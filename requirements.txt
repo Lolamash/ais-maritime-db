@@ -1,0 +1,16 @@
+# 核心 Web 与可视化
+streamlit>=1.38.0
+plotly>=5.24.0
+pydeck>=0.9.1
+folium>=0.17.0
+streamlit-folium>=0.22.0
+
+# 数据库与空间处理
+psycopg[binary]>=3.2.0
+SQLAlchemy>=2.0.35
+python-dotenv>=1.0.1
+
+# 数据处理与算法
+pandas>=2.2.0
+numpy>=1.26.0
+shapely>=2.0.6

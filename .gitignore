@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Environment & Secrets
+.env
+.env.local
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Docker local DB volumes
+pgdata/
+docker/pgdata/
+
+# Large datasets (防止误提交几百 MB 的 NOAA 原始数据)
+data/raw/*
+!data/raw/.gitkeep
+*.csv
+*.zip
+*.gz
+*.parquet
+*.gpkg
+*.dump
+*.bak
+
+# 允许提交 1 万条小样本（用于 4 人首周并行开发）
+!data/sample/
+!data/sample/*.csv
+!data/sample/.gitkeep
