@@ -1,0 +1,6 @@
+-- Task D owns the full index benchmark. These optional starter indexes can be
+-- used by Task B after a no-index baseline has been recorded.
+--
+-- CREATE INDEX idx_ais_points_gist ON ais_points USING GIST (geom);
+-- CREATE INDEX idx_ais_points_geohash ON ais_points (geohash);
+-- CREATE INDEX idx_ais_points_brin_time ON ais_points USING BRIN (base_datetime);

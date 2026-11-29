@@ -1,0 +1,10 @@
+{
+  "source_url": "https://coast.noaa.gov/htdata/CMSP/AISDataHandler/2023/AIS_2023_01_01.zip",
+  "source_archive": null,
+  "archive_member": "AIS_2023_01_01.csv",
+  "rows": 10000,
+  "scanned_rows": 200000,
+  "output": "data\\sample\\ais_sample_10k.csv",
+  "publisher": "NOAA MarineCadastre",
+  "sampling": "balanced_vessels"
+}

@@ -21,15 +21,17 @@
 
 ---
 
-## 二、启动协作清单（Day 1–2，由同学 A 优先完成）
+## 二、底座状态（任务 A 已完成）
 
-为了让 B / C / D 尽快并行开发，同学 A 先按以下步骤把公共底座推到 `main`：
+- [x] PostGIS 16 / 3.5 `docker-compose.yml`；
+- [x] 按共享接口契约建立 `ais_points`、两种轨迹段表与电子围栏表；
+- [x] NOAA 清洗、分批 `COPY` 入库和幂等去重；
+- [x] 固定 30 分钟与自适应轨迹分段，几何类型为 `LineStringM`；
+- [x] 1 万条真实 NOAA 船位样片，共 302 艘活跃船；
+- [x] 页面 1 的海域密度、单船回放和压缩对比；
+- [x] 任务 A 算法、数据和页面降级展示的自动测试。
 
-1. 在仓库根目录新增 `docker-compose.yml`（使用官方镜像 `postgis/postgis:16-3.5`，账号密码与 `.env.example` 对齐）。
-2. 在 `sql/init.sql` 中按 [docs/SCHEMA_AND_CONTRACT.md](docs/SCHEMA_AND_CONTRACT.md) 建好基础表结构（如有字段调整同步改该文档）。
-3. 从 [NOAA MarineCadastre](https://marinecadastre.gov/vessel-traffic/) 下载 1 份真实 AIS CSV 放进本地 `data/raw/`（该目录已配置 `.gitignore`，**不要提交大文件**）。
-4. 编写清洗与导入脚本放到 `scripts/`，并截取 **1 万条小样本** 存为 `data/sample/ais_sample_10k.csv`（`.gitignore` 已放行该目录）提交到仓库。
-5. 推上 `main` 后，B / C / D 拉取代码、启动 Docker 并导入 1 万条样本即可各自开工。
+详细设计与答辩要点见 [docs/TaskA.md](docs/TaskA.md)。
 
 ---
 
@@ -54,7 +56,35 @@ streamlit run app.py
 
 ---
 
-## 四、Git 协作规范（防冲突）
+## 四、导入并构建轨迹段
+
+```bash
+# 清洗演练，不写数据库
+python scripts/ingest_ais.py data/sample/ais_sample_10k.csv --dry-run
+
+# 导入 1 万条真实船位
+python scripts/ingest_ais.py data/sample/ais_sample_10k.csv
+
+# 同时生成固定窗口与自适应 LineStringM 轨迹段
+python scripts/build_segments.py
+
+# 自动检查任务 A
+python -m pytest -q
+```
+
+重新从 NOAA 官方日包提取小样片：
+
+```bash
+python scripts/make_sample.py --rows 10000 \
+  --scan-rows 200000 --balanced-vessels 300
+```
+
+官方日包约 300 MB；HTTP Range 模式只读取生成样片所需的压缩块。需要代理时可加
+`--proxy http://127.0.0.1:7890`，已经下载 ZIP 时可用 `--archive`。
+
+---
+
+## 五、Git 协作规范（防冲突）
 
 1. **不要直接在 `main` 上写业务代码**：每人从 `main` 拉自己的功能分支（例如 `git checkout -b feat/c-collision`）。
 2. **每天开工前先同步 `main`**：

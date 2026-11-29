@@ -1,0 +1,26 @@
+services:
+  postgis:
+    image: postgis/postgis:16-3.5
+    container_name: ais_maritime_postgis
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PGDATABASE:-ais_db}
+      POSTGRES_USER: ${PGUSER:-ais_user}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-ais_pass}
+      TZ: Asia/Shanghai
+    ports:
+      - "${PGPORT:-5432}:5432"
+    volumes:
+      - ais_postgis_data:/var/lib/postgresql/data
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+volumes:
+  ais_postgis_data:
