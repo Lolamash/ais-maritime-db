@@ -83,8 +83,8 @@ def test_stationary_gps_jitter_does_not_create_turns():
 
 def test_time_gap_breaks_trajectory():
     frame = make_track(
-        [(-122.0, 37.0), (-122.001, 37.0), (-122.002, 37.0)],
-        [0, 1, 45],
+        [(-122.0, 37.0), (-122.001, 37.0), (-122.002, 37.0), (-122.003, 37.0)],
+        [0, 1, 45, 46],
     )
     result = segment_trajectory(
         frame,
@@ -101,8 +101,8 @@ def test_time_gap_breaks_trajectory():
 
 def test_fixed_strategy_uses_time_window():
     frame = make_track(
-        [(-122.0, 37.0), (-122.001, 37.0), (-122.002, 37.0)],
-        [0, 20, 40],
+        [(-122.0, 37.0), (-122.001, 37.0), (-122.002, 37.0), (-122.003, 37.0)],
+        [0, 20, 40, 41],
     )
     result = segment_trajectory(
         frame,
@@ -112,6 +112,29 @@ def test_fixed_strategy_uses_time_window():
     )
     assert result.segment_count == 2
     assert result.split_reasons["fixed_window"] == 1
+
+
+def test_fixed_boundary_at_last_point_does_not_emit_degenerate_segment():
+    frame = make_track([(-122.0, 37.0), (-122.001, 37.0)], [0, 31])
+    result = segment_trajectory(
+        frame,
+        SegmentationConfig(
+            strategy="fixed", fixed_minutes=30, simplification_tolerance_m=0
+        ),
+    )
+    assert result.segment_count == 1
+    assert result.segments[0].raw_point_count == 2
+
+
+def test_adaptive_boundary_at_last_point_does_not_emit_degenerate_segment():
+    frame = make_track([(-122.0, 37.0), (-122.001, 37.0)], [0, 31])
+    result = segment_trajectory(
+        frame,
+        SegmentationConfig(gap_break_minutes=20, simplification_tolerance_m=0),
+    )
+    assert result.segment_count == 1
+    assert result.segments[0].raw_point_count == 2
+    assert all(len(segment.vertices) >= 2 for segment in result.segments)
 
 
 def test_bbox_area_is_zero_for_line():

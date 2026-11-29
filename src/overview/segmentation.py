@@ -184,7 +184,8 @@ def _fixed_groups(
         if times[index] - times[start] > window:
             groups.append((start, index, "fixed_window"))
             start = index
-    groups.append((start, len(times) - 1, "end"))
+    if start < len(times) - 1:
+        groups.append((start, len(times) - 1, "end"))
     return groups
 
 
@@ -238,7 +239,8 @@ def _adaptive_groups(
             cumulative_turn = 0.0
         else:
             previous_heading = current_heading
-    groups.append((start, len(coords) - 1, "end"))
+    if start < len(coords) - 1:
+        groups.append((start, len(coords) - 1, "end"))
     return groups
 
 
