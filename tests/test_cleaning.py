@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from src.overview.cleaning import clean_ais_dataframe
+from src.overview.cleaning import _filter_speed_jumps, clean_ais_dataframe
 from src.overview.ingest import ingest_csv
 
 
@@ -153,3 +153,57 @@ def test_streaming_ingest_filters_speed_jump_across_chunk_boundary(tmp_path):
     assert summary["input_rows"] == 4
     assert summary["speed_jump_rows"] == 1
     assert summary["valid_rows"] == 3
+
+
+def test_speed_jump_filter_handles_microsecond_timestamps():
+    # Pandas 3 returns datetime64[us, UTC] by default. Time-unit conversion
+    # must therefore use wall-clock duration rather than raw integer + 1e9.
+    data = pd.DataFrame(
+        {
+            "mmsi": [123456789, 123456789, 123456789],
+            "base_datetime": pd.to_datetime(
+                [
+                    "2023-01-01T00:00:00",
+                    "2023-01-01T00:01:00",
+                    "2023-01-01T00:02:00",
+                ],
+                utc=True,
+            ).astype("datetime64[us, UTC]"),
+            "lat": [37.800, 42.000, 37.802],
+            "lon": [-122.400, -122.400, -122.400],
+        }
+    )
+
+    filtered, dropped = _filter_speed_jumps(data, max_implied_speed_knots=60.0)
+
+    assert dropped == 1
+    assert filtered["lat"].tolist() == [37.800, 37.802]
+
+
+def test_speed_jump_filter_handles_microseconds_across_chunk_boundary():
+    data = pd.DataFrame(
+        {
+            "mmsi": [123456789, 123456789],
+            "base_datetime": pd.to_datetime(
+                ["2023-01-01T00:02:00", "2023-01-01T00:03:00"], utc=True
+            ).astype("datetime64[us, UTC]"),
+            "lat": [42.000, 37.802],
+            "lon": [-122.400, -122.400],
+        }
+    )
+    last_kept_state = {
+        123456789: (
+            -122.400,
+            37.801,
+            pd.Timestamp("2023-01-01T00:01:00", tz="UTC").timestamp(),
+        )
+    }
+
+    filtered, dropped = _filter_speed_jumps(
+        data,
+        max_implied_speed_knots=60.0,
+        last_kept_state=last_kept_state,
+    )
+
+    assert dropped == 1
+    assert filtered["lat"].tolist() == [37.802]

@@ -136,7 +136,11 @@ def _filter_speed_jumps(
             idx_arr = group.index.to_numpy()
             lons = group["lon"].to_numpy(dtype=float)
             lats = group["lat"].to_numpy(dtype=float)
-            ts_arr = group["base_datetime"].astype("int64").to_numpy(dtype=float) / 1e9
+            ts_arr = (
+                (group["base_datetime"] - pd.Timestamp("1970-01-01", tz="UTC"))
+                .dt.total_seconds()
+                .to_numpy(dtype=float)
+            )
             n = len(idx_arr)
             if n == 0:
                 continue

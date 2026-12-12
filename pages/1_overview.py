@@ -244,7 +244,6 @@ def compression_figure(table: pd.DataFrame) -> go.Figure:
         showlegend=False,
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
-        font_color="#dbeafe",
     )
     return figure
 
@@ -270,7 +269,6 @@ def mbr_area_figure(table: pd.DataFrame) -> go.Figure:
         showlegend=False,
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
-        font_color="#dbeafe",
     )
     return figure
 
