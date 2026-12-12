@@ -97,7 +97,7 @@ def segment_trajectory(
     )
 
     if len(data) == 1:
-        vertex_times = (times[0].to_pydatetime(), times[0].to_pydatetime())
+        single_vertex_times = (times[0].to_pydatetime(), times[0].to_pydatetime())
         segment = TrajectorySegment(
             mmsi=vessel_id,
             sequence=0,
@@ -106,7 +106,7 @@ def segment_trajectory(
             raw_point_count=1,
             avg_sog=speeds[0],
             vertices=(coords[0], coords[0]),
-            vertex_times=vertex_times,
+            vertex_times=single_vertex_times,
             length_km=0.0,
             bbox_area_km2=0.0,
         )
@@ -126,15 +126,24 @@ def segment_trajectory(
     reasons: dict[str, int] = {}
     for sequence, (start, end, reason) in enumerate(raw_groups):
         group_coords = coords[start : end + 1]
-        kept_indices = rdp_simplify_indices(
-            group_coords, config.simplification_tolerance_m
-        )
-        if len(kept_indices) < config.minimum_vertices and len(group_coords) >= 2:
-            kept_indices = [0, len(group_coords) - 1]
-        vertices = tuple(group_coords[index] for index in kept_indices)
-        vertex_times = tuple(
-            times[start + index].to_pydatetime() for index in kept_indices
-        )
+        vertices: tuple[Point, ...]
+        vertex_times: tuple[datetime, ...]
+        if len(group_coords) == 1:
+            vertices = (group_coords[0], group_coords[0])
+            vertex_times = (
+                times[start].to_pydatetime(),
+                times[start].to_pydatetime(),
+            )
+        else:
+            kept_indices = rdp_simplify_indices(
+                group_coords, config.simplification_tolerance_m
+            )
+            if len(kept_indices) < config.minimum_vertices:
+                kept_indices = [0, len(group_coords) - 1]
+            vertices = tuple(group_coords[index] for index in kept_indices)
+            vertex_times = tuple(
+                times[start + index].to_pydatetime() for index in kept_indices
+            )
         valid_speeds = [value for value in speeds[start : end + 1] if value is not None]
         segments.append(
             TrajectorySegment(
@@ -182,10 +191,17 @@ def _fixed_groups(
     window = timedelta(minutes=config.fixed_minutes)
     for index in range(1, len(times)):
         if times[index] - times[start] > window:
-            groups.append((start, index, "fixed_window"))
-            start = index
+            step_gap = times[index] - times[index - 1]
+            if step_gap > window or index - 1 == start:
+                groups.append((start, index - 1, "fixed_window"))
+                start = index
+            else:
+                groups.append((start, index - 1, "fixed_window"))
+                start = index - 1
     if start < len(times) - 1:
         groups.append((start, len(times) - 1, "end"))
+    elif start == len(times) - 1 and (not groups or groups[-1][1] < start):
+        groups.append((start, start, "end"))
     return groups
 
 
@@ -201,7 +217,8 @@ def _adaptive_groups(
     for index in range(1, len(coords)):
         elapsed = times[index] - times[start]
         gap = times[index] - times[index - 1]
-        step_m = haversine_km(coords[index - 1], coords[index]) * 1_000
+        step_km = haversine_km(coords[index - 1], coords[index])
+        step_m = step_km * 1_000
         if step_m >= config.turn_min_step_m:
             current_heading = bearing_deg(coords[index - 1], coords[index])
             turn = (
@@ -215,11 +232,26 @@ def _adaptive_groups(
             current_heading = None
             turn = 0.0
 
-        current = coords[start : index + 1]
-        reason = None
+        # Discontinuous breaks (time gap or single-step span/MBR overflow) must not
+        # pull the breaking point into the previous segment or share a boundary.
+        disconnect_reason: str | None = None
         if gap.total_seconds() / 60 > config.gap_break_minutes:
-            reason = "time_gap"
-        elif index - start >= config.max_points:
+            disconnect_reason = "time_gap"
+        elif step_km > config.max_span_km:
+            disconnect_reason = "span"
+        elif bbox_area_km2((coords[index - 1], coords[index])) > config.max_bbox_area_km2:
+            disconnect_reason = "bbox_area"
+
+        if disconnect_reason:
+            groups.append((start, index - 1, disconnect_reason))
+            start = index
+            previous_heading = None
+            cumulative_turn = 0.0
+            continue
+
+        current = coords[start : index + 1]
+        reason: str | None = None
+        if index - start >= config.max_points:
             reason = "point_budget"
         elif elapsed > timedelta(minutes=config.max_duration_minutes):
             reason = "duration"
@@ -233,14 +265,23 @@ def _adaptive_groups(
             reason = "cumulative_turn"
 
         if reason:
-            groups.append((start, index, reason))
-            start = index
-            previous_heading = None
-            cumulative_turn = 0.0
-        else:
+            if index - 1 > start:
+                groups.append((start, index - 1, reason))
+                start = index - 1
+                previous_heading = current_heading
+                cumulative_turn = 0.0
+            else:
+                groups.append((start, start, reason))
+                start = index
+                previous_heading = None
+                cumulative_turn = 0.0
+        elif current_heading is not None:
             previous_heading = current_heading
+
     if start < len(coords) - 1:
         groups.append((start, len(coords) - 1, "end"))
+    elif start == len(coords) - 1 and (not groups or groups[-1][1] < start):
+        groups.append((start, start, "end"))
     return groups
 
 
@@ -300,7 +341,7 @@ def haversine_km(start: Point, end: Point) -> float:
     lon2, lat2 = map(math.radians, end)
     dlon, dlat = lon2 - lon1, lat2 - lat1
     a = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
-    return 2 * 6_371.0088 * math.asin(math.sqrt(a))
+    return 2 * 6_371.0088 * math.asin(math.sqrt(min(1.0, max(0.0, a))))
 
 
 def bbox_area_km2(points: Sequence[Point]) -> float:

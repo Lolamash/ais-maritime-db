@@ -41,7 +41,17 @@ def load_db_overview() -> dict[str, object]:
         FROM data_overview_stats
         """
     ).iloc[0]
-    heatmap = query_df("SELECT lat, lon FROM ais_points LIMIT 250000")
+    raw_point_count = int(stats["raw_point_count"] or 0)
+    heatmap_limit = 250_000
+    if raw_point_count > heatmap_limit:
+        sample_pct = min(100.0, max(1.0, (heatmap_limit / raw_point_count) * 120.0))
+        heatmap = query_df(
+            f"SELECT lat, lon FROM ais_points TABLESAMPLE SYSTEM ({sample_pct:.2f}) LIMIT {heatmap_limit}"
+        )
+        if heatmap.empty:
+            heatmap = query_df(f"SELECT lat, lon FROM ais_points LIMIT {heatmap_limit}")
+    else:
+        heatmap = query_df(f"SELECT lat, lon FROM ais_points LIMIT {heatmap_limit}")
     vessels = query_df(
         """
         SELECT mmsi,
@@ -79,14 +89,18 @@ def load_db_compression() -> tuple[pd.DataFrame, int]:
                count(*) AS segment_count,
                sum(ST_NPoints(geom)) AS stored_vertices,
                sum(point_count) AS segmented_source_points,
-               sum(ST_MemSize(geom)) AS stored_geometry_bytes
+               sum(ST_MemSize(geom)) AS stored_geometry_bytes,
+               COALESCE(avg(ST_Area(ST_Envelope(geom)::geography) / 1e6), 0) AS avg_bbox_area_km2,
+               COALESCE(max(ST_Area(ST_Envelope(geom)::geography) / 1e6), 0) AS max_bbox_area_km2
         FROM ais_segments_fixed
         UNION ALL
         SELECT 'adaptive' AS strategy,
                count(*) AS segment_count,
                sum(ST_NPoints(geom)) AS stored_vertices,
                sum(point_count) AS segmented_source_points,
-               sum(ST_MemSize(geom)) AS stored_geometry_bytes
+               sum(ST_MemSize(geom)) AS stored_geometry_bytes,
+               COALESCE(avg(ST_Area(ST_Envelope(geom)::geography) / 1e6), 0) AS avg_bbox_area_km2,
+               COALESCE(max(ST_Area(ST_Envelope(geom)::geography) / 1e6), 0) AS max_bbox_area_km2
         FROM ais_segments_adaptive
         """
     )
@@ -102,6 +116,7 @@ def compute_local_comparison(frame: pd.DataFrame) -> pd.DataFrame:
         segments = [
             segment for result in results.values() for segment in result.segments
         ]
+        bbox_areas = [segment.bbox_area_km2 for segment in segments]
         rows.append(
             {
                 "strategy": strategy,
@@ -114,6 +129,10 @@ def compute_local_comparison(frame: pd.DataFrame) -> pd.DataFrame:
                     _wkb_linestring_m_bytes(segment.vertices)
                     for segment in segments
                 ),
+                "avg_bbox_area_km2": (
+                    sum(bbox_areas) / len(bbox_areas) if bbox_areas else 0.0
+                ),
+                "max_bbox_area_km2": max(bbox_areas) if bbox_areas else 0.0,
             }
         )
     return pd.DataFrame(rows)
@@ -230,7 +249,35 @@ def compression_figure(table: pd.DataFrame) -> go.Figure:
     return figure
 
 
-def format_bytes(value: float) -> str:
+def mbr_area_figure(table: pd.DataFrame) -> go.Figure:
+    display = table.copy()
+    display["方案"] = display["strategy"].map(
+        {"fixed": "固定 30 分钟", "adaptive": "自适应分段"}
+    )
+    figure = go.Figure(
+        go.Bar(
+            x=display["方案"],
+            y=display["avg_bbox_area_km2"],
+            marker_color=["#ffb703", "#2dc653"],
+            text=display["avg_bbox_area_km2"].map(lambda value: f"{float(value):.3f} km²"),
+            textposition="auto",
+        )
+    )
+    figure.update_layout(
+        height=330,
+        margin=dict(l=10, r=10, t=20, b=10),
+        yaxis_title="平均外接框 MBR 面积 (km²)",
+        showlegend=False,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font_color="#dbeafe",
+    )
+    return figure
+
+
+def format_bytes(value: float | None) -> str:
+    if value is None or pd.isna(value):
+        return "—"
     size = float(value)
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if size < 1024 or unit == "TB":
@@ -333,45 +380,55 @@ with replay_tab:
             else sample.loc[sample["mmsi"].astype(int) == choice].copy()
         )
         track = track.sort_values("base_datetime").reset_index(drop=True)
-        minimum = track["base_datetime"].min().to_pydatetime()
-        maximum = track["base_datetime"].max().to_pydatetime()
-        replay_time = st.slider(
-            "回放时间",
-            min_value=minimum,
-            max_value=maximum,
-            value=maximum,
-            format="YYYY-MM-DD HH:mm",
-        )
-        playback_time = pd.Timestamp(replay_time)
-        played = track.loc[track["base_datetime"] <= playback_time]
-        current = played.tail(1).iloc[0]
-        speed = (
-            f"{float(current['sog']):.1f} kn"
-            if "sog" in current and pd.notna(current["sog"])
-            else "未知"
-        )
-        st.caption(
-            f"{len(track):,} 个船位｜当前点 "
-            f"{pd.Timestamp(current['base_datetime']):%H:%M:%S} UTC｜"
-            f"经度 {current['lon']:.5f}，纬度 {current['lat']:.5f}｜航速 {speed}"
-        )
-        st.pydeck_chart(
-            build_replay(track, playback_time), use_container_width=True
-        )
+        if track.empty:
+            st.warning("该船暂无可用轨迹点。")
+        else:
+            minimum = track["base_datetime"].min().to_pydatetime()
+            maximum = track["base_datetime"].max().to_pydatetime()
+            if len(track) == 1 or minimum == maximum:
+                st.info("该船仅有单个时间点记录，展示静态船位。")
+                playback_time = pd.Timestamp(maximum)
+            else:
+                replay_time = st.slider(
+                    "回放时间",
+                    min_value=minimum,
+                    max_value=maximum,
+                    value=maximum,
+                    format="YYYY-MM-DD HH:mm",
+                )
+                playback_time = pd.Timestamp(replay_time)
+            played = track.loc[track["base_datetime"] <= playback_time]
+            current = played.tail(1).iloc[0]
+            speed = (
+                f"{float(current['sog']):.1f} kn"
+                if "sog" in current and pd.notna(current["sog"])
+                else "未知"
+            )
+            st.caption(
+                f"{len(track):,} 个船位｜当前点 "
+                f"{pd.Timestamp(current['base_datetime']):%H:%M:%S} UTC｜"
+                f"经度 {current['lon']:.5f}，纬度 {current['lat']:.5f}｜航速 {speed}"
+            )
+            st.pydeck_chart(
+                build_replay(track, playback_time), use_container_width=True
+            )
 
 with compression_tab:
     st.subheader("固定时间切分 vs 自适应轨迹分段")
+    db_compression_active = False
     if db_ready:
         try:
             comparison, raw_count = load_db_compression()
-            if comparison.empty:
-                raise RuntimeError("数据库中尚无轨迹段")
-            st.caption("点数和几何字节来自 PostGIS 实际查询。")
+            if comparison.empty or (comparison["segment_count"].fillna(0) <= 0).any():
+                raise RuntimeError("数据库中尚无完整轨迹段")
+            db_compression_active = True
+            st.caption("点数、几何字节与外接框 MBR 面积来自 PostGIS 实际查询。")
         except Exception:
-            sample = load_sample()
+            if sample is None:
+                sample = load_sample()
             comparison = compute_local_comparison(sample)
             raw_count = len(sample)
-            st.caption("数据库中尚无轨迹段，当前使用样片在内存中计算。")
+            st.caption("数据库中尚无完整轨迹段，当前使用样片在内存中计算。")
     else:
         comparison = compute_local_comparison(sample)
         raw_count = len(sample)
@@ -380,32 +437,78 @@ with compression_tab:
     comparison["compressed_ratio"] = (
         1 - comparison["stored_vertices"] / max(raw_count, 1)
     )
-    left, right = st.columns([1.15, 1])
-    with left:
+
+    if db_compression_active and "raw_relation_bytes" in stats:
+        raw_bytes = float(stats["raw_relation_bytes"] or 0)
+        fixed_bytes = float(stats["fixed_relation_bytes"] or 0)
+        adaptive_bytes = float(stats["adaptive_relation_bytes"] or 0)
+        relation_map = {"fixed": fixed_bytes, "adaptive": adaptive_bytes}
+        comparison["table_total_bytes"] = comparison["strategy"].map(relation_map)
+        rel_cols = st.columns(3)
+        rel_cols[0].metric("原始点表总空间", format_bytes(raw_bytes))
+        fixed_save = (1 - fixed_bytes / raw_bytes) * 100 if raw_bytes > 0 else 0.0
+        adaptive_save = (1 - adaptive_bytes / raw_bytes) * 100 if raw_bytes > 0 else 0.0
+        rel_cols[1].metric(
+            "固定分段表总空间",
+            format_bytes(fixed_bytes),
+            delta=f"-{fixed_save:.1f}%",
+            delta_color="inverse",
+        )
+        rel_cols[2].metric(
+            "自适应分段表总空间",
+            format_bytes(adaptive_bytes),
+            delta=f"-{adaptive_save:.1f}%",
+            delta_color="inverse",
+        )
+
+    chart_left, chart_mid, summary_right = st.columns([1.05, 1.05, 0.8])
+    with chart_left:
         st.plotly_chart(compression_figure(comparison), use_container_width=True)
-    with right:
+    with chart_mid:
+        st.plotly_chart(mbr_area_figure(comparison), use_container_width=True)
+    with summary_right:
         best = comparison.sort_values("stored_vertices").iloc[0]
         best_label = "自适应分段" if best["strategy"] == "adaptive" else "固定窗口"
         st.metric("当前最优方案", best_label)
         st.metric("顶点压缩率", f"{best['compressed_ratio'] * 100:.1f}%")
         st.metric("几何存储（近似）", format_bytes(best["stored_geometry_bytes"]))
+        st.metric("平均 MBR 面积", f"{float(best['avg_bbox_area_km2']):.3f} km²")
 
-    table = comparison[
-        [
-            "strategy",
-            "segment_count",
-            "stored_vertices",
-            "stored_geometry_bytes",
-            "compressed_ratio",
-        ]
-    ].copy()
-    table.columns = ["方案", "轨迹段", "存储顶点", "几何字节", "压缩率"]
+    display_cols = [
+        "strategy",
+        "segment_count",
+        "stored_vertices",
+        "stored_geometry_bytes",
+        "avg_bbox_area_km2",
+        "max_bbox_area_km2",
+        "compressed_ratio",
+    ]
+    col_names = [
+        "方案",
+        "轨迹段",
+        "存储顶点",
+        "几何存储",
+        "平均 MBR (km²)",
+        "最大 MBR (km²)",
+        "顶点压缩率",
+    ]
+    if "table_total_bytes" in comparison.columns:
+        display_cols.insert(4, "table_total_bytes")
+        col_names.insert(4, "表总空间")
+
+    table = comparison[display_cols].copy()
+    table.columns = col_names
     table["方案"] = table["方案"].map(
         {"fixed": "固定 30 分钟", "adaptive": "自适应分段"}
     )
-    table["压缩率"] = table["压缩率"].map(lambda value: f"{value * 100:.1f}%")
+    table["几何存储"] = table["几何存储"].map(format_bytes)
+    if "表总空间" in table.columns:
+        table["表总空间"] = table["表总空间"].map(format_bytes)
+    table["平均 MBR (km²)"] = table["平均 MBR (km²)"].map(lambda value: f"{float(value):.3f}")
+    table["最大 MBR (km²)"] = table["最大 MBR (km²)"].map(lambda value: f"{float(value):.3f}")
+    table["顶点压缩率"] = table["顶点压缩率"].map(lambda value: f"{float(value) * 100:.1f}%")
     st.dataframe(table, use_container_width=True, hide_index=True)
     st.caption(
         "自适应分段综合航向拐点、累计转角、外接框面积、跨度、时长和点数预算，"
-        "再用 RDP 去除近共线点；相邻轨迹段共享边界点，LineStringM 的 M 值记录 Unix 秒。"
+        "再用 RDP 去除近共线点；相邻连续段共享边界点，断档/跳变处自动断开，LineStringM 的 M 值记录 Unix 秒。"
     )

@@ -122,8 +122,9 @@ def test_fixed_boundary_at_last_point_does_not_emit_degenerate_segment():
             strategy="fixed", fixed_minutes=30, simplification_tolerance_m=0
         ),
     )
-    assert result.segment_count == 1
-    assert result.segments[0].raw_point_count == 2
+    assert result.segment_count == 2
+    assert all(len(segment.vertices) >= 2 for segment in result.segments)
+    assert result.segments[0].end_time < result.segments[1].start_time
 
 
 def test_adaptive_boundary_at_last_point_does_not_emit_degenerate_segment():
@@ -132,9 +133,118 @@ def test_adaptive_boundary_at_last_point_does_not_emit_degenerate_segment():
         frame,
         SegmentationConfig(gap_break_minutes=20, simplification_tolerance_m=0),
     )
-    assert result.segment_count == 1
-    assert result.segments[0].raw_point_count == 2
+    assert result.segment_count == 2
     assert all(len(segment.vertices) >= 2 for segment in result.segments)
+    assert result.segments[0].end_time < result.segments[1].start_time
+
+
+def test_time_gap_does_not_bridge_across_gap():
+    frame = make_track(
+        [(-122.0, 37.0), (-122.001, 37.0), (-120.0, 39.0), (-120.001, 39.0)],
+        [0, 1, 60, 61],
+    )
+    result = segment_trajectory(
+        frame,
+        SegmentationConfig(
+            gap_break_minutes=20,
+            max_span_km=500,
+            max_bbox_area_km2=500000,
+            simplification_tolerance_m=0,
+        ),
+    )
+    assert result.segment_count == 2
+    assert result.split_reasons["time_gap"] == 1
+    assert result.segments[0].end_time < result.segments[1].start_time
+    assert result.segments[0].bbox_area_km2 == 0.0
+    assert result.segments[1].bbox_area_km2 == 0.0
+
+
+def test_span_overflow_does_not_inflate_previous_segment_mbr():
+    # Two normal points, then a massive teleportation jump far away.
+    frame = make_track(
+        [(-122.0, 37.0), (-122.001, 37.0), (-110.0, 45.0), (-110.001, 45.0)],
+        [0, 1, 2, 3],
+    )
+    result = segment_trajectory(
+        frame,
+        SegmentationConfig(
+            max_span_km=20.0,
+            max_bbox_area_km2=25.0,
+            simplification_tolerance_m=0,
+        ),
+    )
+    assert result.segment_count == 2
+    assert result.split_reasons["span"] == 1
+    assert max(seg.bbox_area_km2 for seg in result.segments) < 1.0
+
+
+def test_sharp_turn_splits_at_corner_keeping_zero_mbr():
+    points = [
+        (-122.0, 37.0),
+        (-122.0, 37.001),
+        (-122.0, 37.002),
+        (-121.999, 37.002),
+        (-121.998, 37.002),
+    ]
+    result = segment_trajectory(
+        make_track(points, [0, 1, 2, 3, 4]),
+        SegmentationConfig(
+            max_span_km=100,
+            max_bbox_area_km2=100,
+            turn_threshold_deg=30,
+            simplification_tolerance_m=0,
+        ),
+    )
+    assert result.segment_count == 2
+    assert result.segments[0].bbox_area_km2 == 0.0
+    assert result.segments[1].bbox_area_km2 == 0.0
+    assert result.segments[0].vertices[-1] == (-122.0, 37.002)
+    assert result.segments[1].vertices[0] == (-122.0, 37.002)
+
+
+def test_low_speed_step_preserves_previous_heading_for_turn_detection():
+    # Move north, pause with tiny <50m drift, then turn 90 deg east.
+    points = [
+        (-122.0, 37.0),
+        (-122.0, 37.001),
+        (-122.0, 37.00105),  # ~5.5 m (< 50 m threshold)
+        (-121.999, 37.00105),
+        (-121.998, 37.00105),
+    ]
+    result = segment_trajectory(
+        make_track(points, [0, 1, 2, 3, 4]),
+        SegmentationConfig(
+            max_span_km=100,
+            max_bbox_area_km2=100,
+            turn_threshold_deg=45,
+            turn_min_step_m=50,
+            simplification_tolerance_m=0,
+        ),
+    )
+    assert result.segment_count == 2
+    assert result.split_reasons["sharp_turn"] == 1
+
+
+def test_single_step_mbr_overflow_at_last_point_disconnects():
+    # Minimal counterexample: P1->P2 is ~15.6 km (< 20 km span) and ~22.8 kn
+    # (< 60 kn speed), but its 2-point MBR area is ~122.4 km^2 (> 25 km^2).
+    frame = make_track(
+        [(0.0, 0.0), (0.0, 0.001), (0.1, 0.1)],
+        [0, 1, 21],
+    )
+    config = SegmentationConfig(
+        max_span_km=20.0,
+        max_bbox_area_km2=25.0,
+        gap_break_minutes=20,
+        simplification_tolerance_m=0,
+    )
+    result = segment_trajectory(frame, config)
+
+    assert result.segment_count == 2
+    assert result.split_reasons["bbox_area"] == 1
+    assert all(seg.bbox_area_km2 <= config.max_bbox_area_km2 for seg in result.segments)
+    assert all(len(seg.vertices) >= 2 for seg in result.segments)
+    assert result.segments[0].end_time < result.segments[1].start_time
 
 
 def test_bbox_area_is_zero_for_line():
