@@ -4,7 +4,10 @@
 """
 from __future__ import annotations
 
+import ast
 import inspect
+import re
+from pathlib import Path
 
 from src.geofence import query
 from src.geofence import benchmark as bm
@@ -136,3 +139,69 @@ def test_save_zone_is_parameterized():
     assert "INSERT INTO geofence_zones" in src
     assert ":wkt" in src and ":name" in src, "存库必须参数化，防注入"
     assert "ST_GeomFromText" in src, "WKT 应转成几何对象"
+
+
+def test_save_zone_picks_single_polygon_for_self_intersection():
+    src = inspect.getsource(query.save_zone)
+    assert "ST_Dump" in src and "ST_GeometryType" in src, (
+        "自相交多边形 ST_MakeValid 会返回 MultiPolygon，需 ST_Dump 取单个 Polygon"
+    )
+    assert "ORDER BY ST_Area" in src and "LIMIT 1" in src, "应取面积最大的那一片"
+
+
+def test_crossing_excludes_vessels_with_hits_in_segment():
+    src = inspect.getsource(query.query_crossing_segments)
+    assert "NOT EXISTS" in src, "缺 NOT EXISTS 排除段内已有落点船（报告 P1-2）"
+    assert "p.base_datetime BETWEEN s.start_time AND s.end_time" in src, (
+        "应按段时间判断落点，避免误排除其它时段的点"
+    )
+
+
+def test_benchmark_explain_makes_zone_valid():
+    assert "ST_MakeValid" in bm.SQL_EXPLAIN, "手画的无效多边形需先修复再参与实验"
+
+
+def test_parse_plan_read_only_buffers():
+    """100 万行超出 temp_buffers 时可能只有 read=，不能返回 None（报告 P2）。"""
+    read_only = [
+        ("Seq Scan on bench_tmp",),
+        ("Buffers: local read=512",),
+        ("Execution Time: 9.000 ms",),
+    ]
+    _, _, pages = bm._parse_plan(read_only)
+    assert pages == 512, "纯 read= 应解析出 512 页，而不是 None"
+
+
+# --- 页面纯函数行为测试（用 AST 抽取，不触发 Streamlit 顶层代码）---
+def _load_page_pure_functions():
+    page = Path(__file__).resolve().parent.parent / "pages" / "2_geofence.py"
+    tree = ast.parse(page.read_text(encoding="utf-8"))
+    wanted = {"geom_to_wkt", "wkt_to_ring", "wkt_fingerprint"}
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+    module = ast.Module(body=nodes, type_ignores=[])
+    namespace = {"re": re}
+    exec(compile(ast.fix_missing_locations(module), "<page-pure-fns>", "exec"), namespace)
+    return namespace
+
+
+def test_geom_to_wkt_closes_ring_and_uses_lon_lat():
+    ns = _load_page_pure_functions()
+    # GeoJSON 坐标是 [lon, lat]，与 WKT 的 "lon lat" 顺序一致
+    geo = {"type": "Polygon", "coordinates": [[[-91.5, 29.0], [-90.5, 29.0], [-90.5, 30.0]]]}
+    wkt = ns["geom_to_wkt"](geo)
+    assert wkt == "POLYGON((-91.5 29.0, -90.5 29.0, -90.5 30.0, -91.5 29.0))"
+    assert wkt.count(",") == 3, "三点多边形应补闭合为四点"
+
+
+def test_wkt_to_ring_reverses_to_lat_lon():
+    ns = _load_page_pure_functions()
+    ring = ns["wkt_to_ring"]("POLYGON((-91.5 29.0, -90.5 29.0, -90.5 30.0, -91.5 29.0))")
+    assert ring[0] == [29.0, -91.5], "folium 要 [lat, lon]，顺序不能反"
+    assert len(ring) == 4
+
+
+def test_fingerprint_ignores_vertex_order():
+    ns = _load_page_pure_functions()
+    a = ns["wkt_fingerprint"]("POLYGON((-91.5 29.0, -90.5 29.0, -90.5 30.0, -91.5 29.0))")
+    b = ns["wkt_fingerprint"]("POLYGON((-90.5 30.0, -91.5 29.0, -90.5 29.0, -91.5 29.0))")
+    assert a == b, "同一个圈的顶点顺序不同，指纹也应一致"

@@ -165,9 +165,18 @@ def query_crossing_segments(zone_wkt: str):
     FROM ais_segments_adaptive s, zone z
     WHERE s.geom && z.geom
       AND ST_Intersects(s.geom, z.geom)
-      -- 起止端点都在围栏外，纯点查询抓不到，只能靠线段补抓
+      -- 起止端点在外还不够：段中间的落点也可能在圈内、点查询已抓到。
+      -- 用 NOT EXISTS 排除"这段时间内已有任一落点在围栏内"的船，
+      -- 只留真正纯点查询会漏的穿行船（验收报告 P1-2）。
       AND NOT ST_Intersects(ST_StartPoint(s.geom), z.geom)
       AND NOT ST_Intersects(ST_EndPoint(s.geom), z.geom)
+      AND NOT EXISTS (
+        SELECT 1 FROM ais_points p
+        WHERE p.mmsi = s.mmsi
+          AND p.base_datetime BETWEEN s.start_time AND s.end_time
+          AND p.geom && z.geom
+          AND ST_Intersects(p.geom, z.geom)
+      )
     ORDER BY s.avg_sog DESC NULLS LAST
     LIMIT 100
     """
@@ -192,7 +201,13 @@ def save_zone(zone_name: str, zone_wkt: str, zone_type: str = "禁航区") -> in
     sql = text(
         """
         INSERT INTO geofence_zones (zone_name, zone_type, geom)
-        VALUES (:name, :type, ST_MakeValid(ST_GeomFromText(:wkt, 4326)))
+        SELECT :name, :type, g.geom
+        FROM (
+          SELECT (ST_Dump(ST_MakeValid(ST_GeomFromText(:wkt, 4326)))).geom AS geom
+        ) g
+        WHERE ST_GeometryType(g.geom) = 'ST_Polygon'
+        ORDER BY ST_Area(g.geom) DESC
+        LIMIT 1
         RETURNING zone_id
         """
     )

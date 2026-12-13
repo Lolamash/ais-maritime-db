@@ -26,6 +26,13 @@ from src.geofence.query import (
 )
 from src.geofence.benchmark import benchmark, DEFAULT_ZONE_WKT
 
+
+@st.cache_data(ttl=60)
+def _cached_reference_points():
+    """参考船位只抽样一次并缓存 60s，避免每次重跑都查库（报告 P2）。"""
+    return query_reference_points()
+
+
 st.set_page_config(page_title="手画电子围栏", page_icon="🚧", layout="wide")
 st.title("🚧 手画电子围栏与空间索引初测")
 st.markdown(
@@ -63,6 +70,12 @@ def wkt_fingerprint(zone_wkt):
 # 用 session_state 记住围栏，任何一次重跑（缩放、点按钮）都不丢
 zone_wkt = st.session_state.get("zone_wkt")
 
+# last_drawn_fp：最后一次"由用户真正手画并被接受"的围栏指纹。
+# 点"载入示例"或"加载已存禁航区"只改 zone_wkt、不动这个指纹，
+# 于是回传的旧手画圈不会把新加载的围栏顶回去（验收报告 P1-1）。
+if "last_drawn_fp" not in st.session_state:
+    st.session_state.last_drawn_fp = wkt_fingerprint(zone_wkt) if zone_wkt else None
+
 show_ref = st.checkbox("显示参考船位点（灰色小点，帮助定位画圈）", value=True)
 
 # 预设示例：解决"盲画查出 0 条"，点一下就有一个确定有船的围栏
@@ -83,7 +96,10 @@ if zone_wkt:
         df = query_violations(zone_wkt)
         elapsed_ms = (time.perf_counter() - t0) * 1000
         if not df.empty:
-            tracks = query_vessel_tracks(df["mmsi"].tolist())
+            # 全量下违规船可达数百艘，只给停留最久的 Top 30 画红线，
+            # 防止 LIMIT 5000 按 MMSI 顺序截断 + 浏览器卡顿（报告 P2）
+            top_mmsis = df.nlargest(30, "dwell_minutes")["mmsi"].tolist()
+            tracks = query_vessel_tracks(top_mmsis)
         stage_df = query_stage_comparison(zone_wkt)
         cross_df = query_crossing_segments(zone_wkt)
     except Exception as exc:  # noqa: BLE001 - 页面层要给断库降级提示
@@ -94,7 +110,7 @@ m = folium.Map(location=[29.5, -91.0], zoom_start=7)
 
 if show_ref:
     try:
-        ref = query_reference_points()
+        ref = _cached_reference_points()
         for _, row in ref.iterrows():
             folium.CircleMarker(
                 location=[row["lat"], row["lon"]],
@@ -108,8 +124,9 @@ if show_ref:
         pass
 
 if zone_wkt:
+    ring = wkt_to_ring(zone_wkt)
     folium.Polygon(
-        locations=wkt_to_ring(zone_wkt),
+        locations=ring,
         color="red",
         weight=2,
         fill=True,
@@ -117,6 +134,8 @@ if zone_wkt:
         fill_opacity=0.15,
         tooltip="禁航区",
     ).add_to(m)
+    # 地图跟随围栏位置：加载外海/远处围栏时视野不再锁死在默认中心
+    m.fit_bounds(ring, padding=(30, 30))
 
 if tracks is not None and not tracks.empty:
     for mmsi, group in tracks.groupby("mmsi"):
@@ -144,18 +163,26 @@ Draw(
     edit_options={"edit": True},
 ).add_to(m)
 
-map_data = st_folium(m, height=460, use_container_width=True, key="zone_map")
+map_data = st_folium(
+    m,
+    height=460,
+    use_container_width=True,
+    key="zone_map",
+    # 只回传画图字段：平移/缩放不再触发整页重跑（报告 P1-1）
+    returned_objects=["last_active_drawing"],
+)
 
-# 本次新画的围栏落到 session_state，下一轮重跑时地图就能重绘出来（刷新不丢）
-# 关键：用"指纹"比对，只有真的画了不同的圈才 rerun，避免程序重绘的圈被当成新圈导致死循环
+# 只把"用户真的新画了图形"写回 zone_wkt，与 last_drawn_fp 比对而非 zone_wkt。
+# 这样点示例/加载已存围栏改了 zone_wkt 后，st_folium 里残留的旧手画圈
+# 指纹等于 last_drawn_fp，不会把新围栏顶回去。
 if map_data and map_data.get("last_active_drawing"):
     geom = map_data["last_active_drawing"].get("geometry")
     if geom and geom.get("type") == "Polygon":
         new_wkt = geom_to_wkt(geom)
         new_fp = wkt_fingerprint(new_wkt)
-        old_fp = wkt_fingerprint(zone_wkt) if zone_wkt else None
-        if new_fp != old_fp:
+        if new_fp != st.session_state.last_drawn_fp:
             st.session_state.zone_wkt = new_wkt
+            st.session_state.last_drawn_fp = new_fp  # 只在新画时更新指纹
             st.rerun()
 
 if db_error:
@@ -163,7 +190,11 @@ if db_error:
 elif zone_wkt:
     st.write(f"本次查询耗时：{elapsed_ms:.1f} ms")
     if df is not None and not df.empty:
-        st.caption(f"检出 {len(df)} 艘违规船（红色为其在库内的完整航迹）。")
+        shown = min(30, len(df))
+        st.caption(
+            f"检出 {len(df)} 艘违规船；红色航迹画的是停留最久的 Top {shown} 艘"
+            "（全量下防止浏览器卡顿，完整明细见下方表格）。"
+        )
         st.dataframe(df, use_container_width=True)
     else:
         st.info("该围栏内没有检出违规船，可以试试示例围栏或把圈画大一点。")

@@ -25,7 +25,7 @@ DEFAULT_ZONE_WKT = (
 SQL_EXPLAIN = """
 EXPLAIN (ANALYZE, BUFFERS)
 WITH zone AS (
-  SELECT ST_GeomFromText(:zone_wkt, 4326) AS geom
+  SELECT ST_MakeValid(ST_GeomFromText(:zone_wkt, 4326)) AS geom
 )
 SELECT count(*)
 FROM bench_tmp p, zone z
@@ -57,11 +57,15 @@ def _parse_plan(rows) -> tuple[float, str, int | None]:
     else:
         scan = "Seq Scan"
     # 取第一个 Buffers 行（执行阶段根节点汇总，位于 Planning 行之前）。
-    # 临时表用 local buffer、正式表用 shared buffer，两者都要认；
-    # read= 可能缺失（数据全在内存时只有 hit=），用可选分组兼容。
-    mb = re.search(r"Buffers:\s+(?:shared|local)\s+hit=(\d+)(?:\s+read=(\d+))?", plan)
-    if mb:
-        pages = int(mb.group(1)) + (int(mb.group(2)) if mb.group(2) else 0)
+    # 临时表用 local buffer、正式表用 shared buffer，两者都要认。
+    # hit= 与 read= 互不依赖：数据全在内存时只有 hit=，超出 temp_buffers
+    # 时可能出现纯 read=，分别匹配再相加，缺任一也不返回 None（报告 P2）。
+    m_buf = re.search(r"Buffers:\s+(?:shared|local)[^\n]*", plan)
+    if m_buf:
+        buf_line = m_buf.group(0)
+        hit = re.search(r"\bhit=(\d+)", buf_line)
+        read = re.search(r"\bread=(\d+)", buf_line)
+        pages = (int(hit.group(1)) if hit else 0) + (int(read.group(1)) if read else 0)
     else:
         pages = None
     return float(m.group(1)), scan, pages
