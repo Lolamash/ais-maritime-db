@@ -325,7 +325,7 @@ def build_segment_coarse_collision_sql(
     )
 
     sql = f"""
-    WITH active_segments AS (
+    WITH active_segments AS NOT MATERIALIZED (
         SELECT
             s.mmsi,
             s.start_time,

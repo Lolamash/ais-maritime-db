@@ -10,6 +10,12 @@ import pandas as pd
 import pytest
 
 from src.collision.anomaly import detect_loitering_local
+from src.collision.cli import (
+    Palette,
+    compute_pairs_fingerprint,
+    render_explain_tree,
+    summarize_key_operators,
+)
 from src.collision.colregs import decode_vessel_type, evaluate_encounter_advice
 from src.collision.detector import compute_pair_distance_series, detect_collisions_local
 from src.collision.models import CollisionConfig, LoiteringConfig
@@ -165,6 +171,9 @@ def test_sql_builders_and_explain_parser():
         assert "SELECT" in sql
         assert params["distance_m"] == 500.0
 
+    seg_sql, _ = build_segment_coarse_collision_sql(cfg)
+    assert "AS NOT MATERIALIZED" in seg_sql
+
     mock_explain = [
         {
             "Planning Time": 1.25,
@@ -261,4 +270,56 @@ def test_colregs_and_replay_widget():
     )
     assert "timeSlider" in html
     assert "ALPHA" in html and "BETA" in html
+
+
+def test_cli_fingerprint_and_plan_tree():
+    df_a = pd.DataFrame(
+        [
+            {"mmsi_1": 100, "mmsi_2": 200, "min_distance_m": 123.4},
+            {"mmsi_1": 101, "mmsi_2": 205, "min_distance_m": 310.0},
+        ]
+    )
+    df_b = df_a.iloc[::-1].reset_index(drop=True)
+    assert compute_pairs_fingerprint(df_a) == compute_pairs_fingerprint(df_b)
+
+    mock_plan = {
+        "Planning Time": 0.9,
+        "Execution Time": 35.3,
+        "Plan": {
+            "Node Type": "Limit",
+            "Actual Total Time": 35.2,
+            "Actual Rows": 30,
+            "Actual Loops": 1,
+            "Shared Hit Blocks": 310,
+            "Shared Read Blocks": 0,
+            "Plans": [
+                {
+                    "Node Type": "Hash Join",
+                    "Actual Total Time": 34.8,
+                    "Actual Rows": 30,
+                    "Actual Loops": 1,
+                    "Hash Cond": "(a.mmsi = b.mmsi)",
+                    "Plans": [
+                        {
+                            "Node Type": "Index Scan",
+                            "Relation Name": "ais_points",
+                            "Index Name": "idx_ais_points_vessel_time",
+                            "Actual Total Time": 12.1,
+                            "Actual Rows": 210,
+                            "Actual Loops": 1,
+                        }
+                    ],
+                }
+            ],
+        },
+    }
+    tree = render_explain_tree(mock_plan, title="segment_coarse", p=Palette(enabled=False))
+    assert "Hash Join" in tree
+    assert "idx_ais_points_vessel_time" in tree
+    assert "35.30 ms" in tree
+
+    ops = summarize_key_operators(mock_plan)
+    assert "Index Scan(idx_ais_points_vessel_time)" in ops
+    assert "Hash Join" in ops
+
 
