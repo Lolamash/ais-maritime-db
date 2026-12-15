@@ -24,11 +24,11 @@
 # 1. 拉取 105 万条真实 NOAA AIS 数据到 data/raw/（仅下载约 40 MB，不提交 Git）
 python -m src.benchmark.fetch_noaa --rows 1050000 --output data/raw/ais_noaa_1m.csv
 
-# 2. 派生全套隔离实验镜像表（不污染业务表）
+# 2. 派生全套隔离实验镜像表（不污染业务表，默认 BRIN pages_per_range=64）
 python -m src.benchmark.setup_tables --pages-per-range 64
 
-# 3. 命令行一键跑完全套三大实验并更新离线快照 data/sample/benchmark_snapshot.json
-python -m src.benchmark.run_report --save-snapshot
+# 3. 命令行一键跑完全套三大实验，更新离线快照并同源同步 docs/TaskD.md 表格
+python -m src.benchmark.run_report --save-snapshot --sync-doc
 
 # 4. 清理全部 bench_* 镜像表
 python -m src.benchmark.setup_tables --drop

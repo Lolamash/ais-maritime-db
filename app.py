@@ -99,7 +99,7 @@ if health["online"]:
         )
 else:
     st.warning(
-        f"🟡 数据库暂未连接（{health['error']}）。页面 1 / 页面 3 支持内置 10k 真实样片离线预览，页面 4 支持载入本地实验快照。"
+        f"🟡 数据库暂未连接（{health['error']}）。页面 1 / 页面 3 支持内置 10k 真实样片离线预览；页面 2 / 页面 4 需连接 PostGIS 活库运行。"
     )
 
 st.divider()

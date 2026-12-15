@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import py_compile
+import sys
+import threading
+import types
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -19,9 +24,28 @@ from src.benchmark.geohash_cover import (
     polygon_wkt_to_geohash_ranges,
 )
 from src.benchmark.index_bench import build_index_query_sql, normalize_polygon_wkt
-from src.benchmark.models import INDEX_PROFILES
-from src.benchmark.snapshot import load_benchmark_snapshot, save_benchmark_snapshot
-from src.benchmark.write_bench import _build_worker_batches
+from src.benchmark.models import INDEX_PROFILES, WRITE_PROFILE_BY_KEY, WriteBenchConfig
+from src.benchmark.run_report import (
+    SYNC_END_MARKER,
+    SYNC_START_MARKER,
+    render_benchmark_markdown,
+    sync_taskd_markdown,
+)
+from src.benchmark.setup_tables import setup_benchmark_tables
+from src.benchmark.snapshot import (
+    extract_snapshot_brin_ppr,
+    is_snapshot_downgrade,
+    load_benchmark_snapshot,
+    resolve_snapshot_save_target,
+    save_benchmark_snapshot,
+)
+from src.benchmark.write_bench import (
+    _build_worker_batches,
+    _build_worker_copy_payloads,
+    _profile_index_ddls,
+    _run_worker_inserts,
+    _serialize_batch_to_copy_bytes,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SAMPLE_CSV = PROJECT_ROOT / "data" / "sample" / "ais_sample_10k.csv"
@@ -219,3 +243,268 @@ def test_snapshot_save_and_load_roundtrip(tmp_path: Path):
 def test_streamlit_pages_compile_cleanly():
     py_compile.compile(str(PROJECT_ROOT / "app.py"), doraise=True)
     py_compile.compile(str(PROJECT_ROOT / "pages" / "4_benchmark.py"), doraise=True)
+
+
+def test_write_copy_payload_serialization_and_escaping():
+    ts = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    batch = [
+        (300000001, ts, -90.5, 29.5, 10.25, 90.0, "9vrf0000"),
+        (300000002, ts, -90.4, 29.6, None, float("nan"), "ab\tc\\d\n"),
+    ]
+    raw = _serialize_batch_to_copy_bytes(batch)
+    assert isinstance(raw, bytes)
+    lines = raw.decode("utf-8").splitlines()
+    assert len(lines) == 2
+
+    cols0 = lines[0].split("\t")
+    assert len(cols0) == 8
+    assert cols0[0] == "300000001"
+    assert cols0[1] == "2026-01-01T00:00:00+00:00"
+    assert cols0[6] == "SRID=4326;POINT(-90.500000 29.500000)"
+    assert cols0[7] == "9vrf0000"
+
+    cols1 = lines[1].split("\t")
+    assert len(cols1) == 8
+    assert cols1[4] == r"\N"
+    assert cols1[5] == r"\N"
+    assert cols1[7] == r"ab\tc\\d\n"
+
+    payloads = _build_worker_copy_payloads([[batch], []])
+    assert len(payloads) == 1
+    assert payloads[0] == [raw]
+
+
+def test_write_worker_uses_bulk_copy_write_and_barrier_before_timing(monkeypatch):
+    events: list[str] = []
+    written_chunks: list[bytes] = []
+
+    class FakeCopy:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def write(self, data: bytes):
+            assert isinstance(data, bytes)
+            written_chunks.append(data)
+            events.append("copy.write")
+
+        def write_row(self, row):
+            raise AssertionError("Should use bulk copy.write(bytes), not row-by-row copy.write_row()")
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql: str):
+            events.append(f"execute:{sql}")
+
+        def copy(self, sql: str):
+            assert "COPY bench_write_target" in sql
+            return FakeCopy()
+
+    class FakeConn:
+        def __enter__(self):
+            events.append("connect")
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            events.append("close")
+            return False
+
+        def cursor(self):
+            return FakeCursor()
+
+        def commit(self):
+            events.append("commit")
+
+    class RecordingBarrier:
+        def wait(self, timeout=None):
+            events.append("barrier.wait")
+            return 0
+
+        def abort(self):
+            events.append("barrier.abort")
+
+    fake_psycopg = types.ModuleType("psycopg")
+    fake_psycopg.connect = lambda dsn, autocommit=False: FakeConn()
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+
+    lats, w_start, w_end = _run_worker_inserts(
+        "postgresql://fake",
+        [b"row1\n", b"row2\n"],
+        synchronous_commit=False,
+        start_barrier=RecordingBarrier(),  # type: ignore[arg-type]
+    )
+    assert len(lats) == 2
+    assert w_end >= w_start
+    assert written_chunks == [b"row1\n", b"row2\n"]
+    # 建连与 SET synchronous_commit 必须在 barrier.wait 之前，copy.write 必须在之后
+    assert events.index("connect") < events.index("barrier.wait")
+    assert events.index("execute:SET synchronous_commit = off") < events.index("barrier.wait")
+    assert events.index("barrier.wait") < events.index("copy.write")
+    assert "barrier.abort" not in events
+
+
+def test_write_profile_labels_and_unified_brin_defaults():
+    assert WRITE_PROFILE_BY_KEY["none"]["label"] == "无空间索引（仅主键）"
+    cfg = WriteBenchConfig()
+    assert cfg.brin_pages_per_range == 64
+    ddls = _profile_index_ddls("brin_time")
+    assert len(ddls) == 1
+    assert "pages_per_range = 64" in ddls[0]
+
+
+def test_setup_benchmark_tables_uses_independent_transactions_per_table():
+    tx_count = 0
+    executed_sql: list[str] = []
+
+    class FakeResult:
+        def __init__(self, scalar_val=100, mapping_val=None):
+            self._scalar = scalar_val
+            self._mapping = mapping_val or {"row_count": 100, "table_bytes": 8192, "index_bytes": 4096}
+
+        def scalar(self):
+            return self._scalar
+
+        def mappings(self):
+            return self
+
+        def one(self):
+            return self._mapping
+
+    class FakeConn:
+        def execute(self, stmt, params=None):
+            sql = str(stmt)
+            executed_sql.append(sql)
+            return FakeResult()
+
+    class FakeEngine:
+        @contextmanager
+        def begin(self):
+            nonlocal tx_count
+            tx_count += 1
+            yield FakeConn()
+
+    records = setup_benchmark_tables(engine=FakeEngine(), include_segments=True)  # type: ignore[arg-type]
+    assert len(records) == 9
+    # 1 次前置检查建元表 + 7 张点表 + 2 张轨迹段表 = 10 次独立事务提交
+    assert tx_count == 10
+    # 默认 BRIN pages_per_range 统一为 64
+    brin_ddls = [s for s in executed_sql if "USING BRIN" in s]
+    assert len(brin_ddls) == 2
+    assert all("pages_per_range = 64" in s for s in brin_ddls)
+
+
+def test_snapshot_downgrade_guard_and_brin_metadata(tmp_path: Path):
+    formal = tmp_path / "benchmark_snapshot.json"
+    local = tmp_path / "benchmark_snapshot_local.json"
+    existing_1m = {
+        "dataset_rows": 1_000_000,
+        "dataset_metadata": {"brin_pages_per_range": 64},
+    }
+
+    assert extract_snapshot_brin_ppr(existing_1m) == 64
+    assert is_snapshot_downgrade(10_000, existing_1m) == (True, 1_000_000)
+    # 百万数据清洗后小幅减少（如 995,000 行）不应被误判为降级
+    assert is_snapshot_downgrade(995_000, existing_1m) == (False, 1_000_000)
+
+    target, redirected, msg = resolve_snapshot_save_target(
+        10_000, existing_1m, default_path=formal, local_path=local, force_overwrite=False
+    )
+    assert redirected is True
+    assert target == local
+    assert "benchmark_snapshot_local.json" in msg
+
+    target_forced, redirected_forced, _ = resolve_snapshot_save_target(
+        10_000, existing_1m, default_path=formal, local_path=local, force_overwrite=True
+    )
+    assert redirected_forced is False
+    assert target_forced == formal
+
+
+def test_render_and_sync_taskd_markdown(tmp_path: Path):
+    payload = {
+        "scenario_name": "港口极高密区",
+        "storage_rows": [
+            {
+                "variant": "points",
+                "label": "原始散点表",
+                "table_name": "bench_pts_gist",
+                "row_count": 1000,
+                "total_bytes": 1024 * 1024,
+                "median_ms": 10.0,
+                "total_buffer_blocks": 100,
+                "coarse_candidates": 55,
+                "exact_hits": 50,
+                "distinct_vessels": 12,
+                "false_positive_rate": 0.0909,
+                "avg_mbr_area_km2": 0.0,
+            },
+            {
+                "variant": "adaptive",
+                "label": "自适应轨迹段",
+                "table_name": "bench_seg_adaptive_gist",
+                "row_count": 80,
+                "total_bytes": 128 * 1024,
+                "median_ms": 1.0,
+                "total_buffer_blocks": 10,
+                "coarse_candidates": 15,
+                "exact_hits": 14,
+                "distinct_vessels": 12,
+                "false_positive_rate": 0.0667,
+                "avg_mbr_area_km2": 1.25,
+            },
+        ],
+        "skew_port_rows": [
+            {
+                "index_key": "gist",
+                "label": "GiST (R-Tree)",
+                "exact_hits": 50,
+                "median_ms": 1.25,
+                "total_buffer_blocks": 20,
+                "index_bytes": 512 * 1024,
+                "build_ms": 120.0,
+                "scan_summary": "Bitmap Heap Scan + Bitmap Index Scan",
+            }
+        ],
+        "skew_ocean_rows": [
+            {"index_key": "gist", "exact_hits": 5, "median_ms": 0.15, "total_buffer_blocks": 4}
+        ],
+        "wide_region_rows": [
+            {"index_key": "gist", "exact_hits": 400, "median_ms": 8.5, "total_buffer_blocks": 90}
+        ],
+        "write_rows": [
+            {
+                "profile_key": "none",
+                "label": "无空间索引（仅主键）",
+                "total_rows": 150000,
+                "concurrency": 8,
+                "batch_size": 2000,
+                "synchronous_commit": False,
+                "throughput_rps": 300000.0,
+                "p50_batch_ms": 40.0,
+                "p95_batch_ms": 60.0,
+                "wal_bytes": 20 * 1024 * 1024,
+                "index_bytes": 3 * 1024 * 1024,
+                "index_overhead_ratio": 0.2,
+            }
+        ],
+    }
+
+    md = render_benchmark_markdown(payload)
+    assert "bench_seg_adaptive_gist" in md
+    assert "300,000.0" in md
+    assert "Bitmap Heap Scan + Bitmap Index Scan" in md
+
+    doc = tmp_path / "TaskD.md"
+    doc.write_text(f"Header\n{SYNC_START_MARKER}\nold\n{SYNC_END_MARKER}\nFooter\n", encoding="utf-8")
+    assert sync_taskd_markdown(payload, doc) is True
+    updated = doc.read_text(encoding="utf-8")
+    assert "Header" in updated and "Footer" in updated
+    assert "300,000.0" in updated
+    assert "\nold\n" not in updated

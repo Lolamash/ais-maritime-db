@@ -5,7 +5,7 @@
 2. 偏斜海域 7 档多维空间索引全景对决（第 9/10 章）：无索引 / 复合 B-tree / Z-Curve Geohash /
    GiST / SP-GiST / 未聚簇 BRIN / Geohash 空间聚簇 BRIN，支持无缝沿用页面 2 手画围栏；
 3. 高频并发写放大压测（第 6/8 章）：多线程流式写入下的吞吐量、P50/P95 延迟与 WAL 写放大；
-4. 读写权衡象限总结与离线防翻车快照。
+4. 读写权衡象限总结与实验报告数据导出。
 """
 
 from __future__ import annotations
@@ -35,14 +35,10 @@ from src.benchmark.index_bench import (
 from src.benchmark.models import INDEX_PROFILES, WRITE_PROFILES, QueryScenario, WriteBenchConfig
 from src.benchmark.setup_tables import (
     BenchTableStatus,
+    collect_dataset_metadata,
     get_benchmark_tables_status,
     probe_postgres_tcp,
     setup_benchmark_tables,
-)
-from src.benchmark.snapshot import (
-    DEFAULT_SNAPSHOT_PATH,
-    load_benchmark_snapshot,
-    save_benchmark_snapshot,
 )
 from src.benchmark.write_bench import run_write_stress_benchmark, write_rows_to_df
 from src.common.db import query_df
@@ -94,7 +90,7 @@ SHORT_INDEX_LABELS = {
 }
 
 SHORT_WRITE_LABELS = {
-    "none": "无索引",
+    "none": "仅主键基线",
     "brin_time": "时间 BRIN",
     "gist": "GiST 空间",
     "multi_index": "4 索引叠加",
@@ -413,17 +409,57 @@ def _build_tradeoff_quadrant(index_df: pd.DataFrame, write_df: pd.DataFrame) -> 
     wr_map = {str(r["profile_key"]): r for _, r in write_df.iterrows()}
 
     points: list[dict[str, Any]] = []
+    # (展示名, 读指标键, 写指标键, 颜色, 是否为读/写组合示意, hover 附加口径说明)
     pairs = [
-        ("无空间索引（全表扫描）", "noidx", "none", "#ef4444"),
-        ("时间/未聚簇 BRIN（热表抗写）", "brin_raw", "brin_time", "#38bdf8"),
-        ("GiST 空间索引（历史冷表抗查）", "gist", "gist", "#22c55e"),
+        (
+            "无空间索引（全表扫描）",
+            "noidx",
+            "none",
+            "#ef4444",
+            False,
+            "同构实测：无空间索引基线（写表含自增主键）",
+        ),
+        (
+            "时间/未聚簇 BRIN（热表抗写｜组合示意）",
+            "brin_raw",
+            "brin_time",
+            "#38bdf8",
+            True,
+            "读/写组合示意：读耗时取未聚簇空间 BRIN，写吞吐取时间 BRIN",
+        ),
+        (
+            "GiST 空间索引（历史冷表抗查）",
+            "gist",
+            "gist",
+            "#22c55e",
+            False,
+            "同构实测：单 GiST 空间索引读耗时与实时并发写吞吐",
+        ),
     ]
     if "brin_clustered" in idx_map and "brin_time" in wr_map:
-        pairs.append(("空间聚簇 BRIN（归档只读）", "brin_clustered", "brin_time", "#a855f7"))
-    if "spgist" in idx_map and "multi_index" in wr_map:
-        pairs.append(("过度叠加 4 索引（反例）", "gist", "multi_index", "#f59e0b"))
+        pairs.append(
+            (
+                "空间聚簇 BRIN（归档只读｜组合示意）",
+                "brin_clustered",
+                "brin_time",
+                "#a855f7",
+                True,
+                "读/写组合示意：读耗时取空间聚簇 BRIN，写吞吐参考热表时间 BRIN（需冷热分离离线按 Geohash 重排，不可直接实时乱序写）",
+            )
+        )
+    if "gist" in idx_map and "multi_index" in wr_map:
+        pairs.append(
+            (
+                "过度叠加 4 索引（反例｜组合示意）",
+                "gist",
+                "multi_index",
+                "#f59e0b",
+                True,
+                "读/写组合示意：写吞吐为实测 4 索引叠加值，读耗时借用单 GiST 实测值（单次查询优化器仍择优走单个空间索引）",
+            )
+        )
 
-    for name, r_key, w_key, color in pairs:
+    for name, r_key, w_key, color, is_composite, pairing_note in pairs:
         if r_key in idx_map and w_key in wr_map:
             r_row = idx_map[r_key]
             w_row = wr_map[w_key]
@@ -434,6 +470,8 @@ def _build_tradeoff_quadrant(index_df: pd.DataFrame, write_df: pd.DataFrame) -> 
                     "write_rps": float(w_row["throughput_rps"]),
                     "size_mb": max(float(r_row["index_bytes"]) / (1024 * 1024), 0.1),
                     "color": color,
+                    "is_composite": is_composite,
+                    "pairing_note": pairing_note,
                 }
             )
     if not points:
@@ -461,6 +499,7 @@ def _build_tradeoff_quadrant(index_df: pd.DataFrame, write_df: pd.DataFrame) -> 
                 textposition=tpos,
                 cliponaxis=False,
                 marker=dict(
+                    symbol="diamond" if pt["is_composite"] else "circle",
                     size=max(14, min(38, 14 + pt["size_mb"] * 3)),
                     color=pt["color"],
                     line=dict(color="#ffffff", width=1.5),
@@ -469,12 +508,18 @@ def _build_tradeoff_quadrant(index_df: pd.DataFrame, write_df: pd.DataFrame) -> 
                     f"<b>{pt['name']}</b><br>"
                     f"围栏读耗时: {pt['read_ms']:.2f} ms<br>"
                     f"并发写吞吐: {pt['write_rps']:,.0f} rows/s<br>"
-                    f"索引体积: {pt['size_mb']:.2f} MB<extra></extra>"
+                    f"索引体积: {pt['size_mb']:.2f} MB<br>"
+                    f"口径说明: {pt['pairing_note']}<extra></extra>"
                 ),
             )
         )
     fig.update_layout(
-        title=dict(text="读写权衡象限图（越靠左上角越优：读耗时低 + 写吞吐高）", y=0.97, x=0.0, xanchor="left"),
+        title=dict(
+            text="读写权衡象限图（越靠左上角越优；圆形=同构直测，菱形=读/写组合示意）",
+            y=0.97,
+            x=0.0,
+            xanchor="left",
+        ),
         height=410,
         margin=dict(l=24, r=24, t=64, b=36),
         xaxis_title="空间围栏查询中位耗时 (ms，越左越快)",
@@ -496,18 +541,9 @@ st.caption(
 )
 
 db_ready, db_msg, bench_status = check_db_and_bench_status()
-snapshot_data = load_benchmark_snapshot()
 
 with st.sidebar:
     st.header("实验室控制台")
-    use_snapshot = st.toggle(
-        "载入本地实测快照（离线兜底）",
-        value=(not db_ready and snapshot_data is not None),
-        disabled=(snapshot_data is None),
-        help="勾选后直接展示已保存的 JSON 实验快照，便于无库环境演示或对比历史全量实验结果。",
-    )
-
-    st.divider()
     st.subheader("1. 实验镜像表管理")
     max_rows_opt = st.number_input(
         "镜像表行数上限（0 = 全量）",
@@ -520,8 +556,8 @@ with st.sidebar:
     brin_ppr = st.select_slider(
         "BRIN pages_per_range",
         options=[8, 16, 32, 64, 128],
-        value=32,
-        help="每个 BRIN 块范围包含的 8KB 数据页数；未聚簇与空间聚簇组采用同一参数控制变量。",
+        value=64,
+        help="每个 BRIN 块范围包含的 8KB 数据页数（默认 64，与 TaskD 报告一致）；未聚簇与空间聚簇组采用同一参数控制变量。",
     )
     if st.button(
         "初始化 / 重建 bench_* 镜像表",
@@ -556,14 +592,12 @@ with st.sidebar:
     )
 
 # 顶部状态条
-if use_snapshot and snapshot_data is not None:
-    saved_at = snapshot_data.get("saved_at_utc", "未知时间")
-    snap_rows = snapshot_data.get("dataset_rows", "未知")
-    st.info(f"📦 当前处于**本地实验快照模式**（快照数据量：{snap_rows:,} 行｜保存时间：{saved_at}）" if isinstance(snap_rows, int) else f"📦 当前处于**本地实验快照模式**（保存时间：{saved_at}）")
-elif db_ready and bench_status is not None:
+if db_ready and bench_status is not None:
+    live_ppr = bench_status.brin_pages_per_range
+    ppr_note = f" ｜ BRIN `pages_per_range = {live_ppr}`" if live_ppr is not None else ""
     st.success(
         f"🟢 PostGIS 已连接：{db_msg} ｜ 业务点表 `{bench_status.source_points:,}` 行 ｜ "
-        f"实验镜像表 `{len(bench_status.ready_point_tables)}/7` 点表、`{len(bench_status.ready_segment_tables)}/2` 轨迹段表"
+        f"实验镜像表 `{len(bench_status.ready_point_tables)}/7` 点表、`{len(bench_status.ready_segment_tables)}/2` 轨迹段表{ppr_note}"
     )
     if bench_status.source_points < 100_000:
         st.warning(
@@ -590,7 +624,7 @@ else:
 
 page2_wkt = st.session_state.get("zone_wkt")
 scenarios: list[QueryScenario] = []
-if db_ready and not use_snapshot:
+if db_ready:
     try:
         scenarios = discover_query_scenarios(page2_wkt=page2_wkt)
     except Exception:
@@ -619,50 +653,46 @@ if not scenarios:
 scenario_options = [s.key for s in scenarios] + ["custom"]
 scenario_map = {s.key: s for s in scenarios}
 
-if not use_snapshot:
-    sc_col1, sc_col2 = st.columns([2.2, 3.0])
-    with sc_col1:
-        selected_sc_key = st.selectbox(
-            "选择围栏测试场景（支持自动热点 & 页面 2 手画联动）",
-            options=scenario_options,
-            format_func=lambda k: (
-                "✍️ 自定义 WKT 多边形"
-                if k == "custom"
-                else (
-                    f"{scenario_map[k].name}"
-                    + (
-                        f"（估算约 {scenario_map[k].point_estimate:,} 点 / {scenario_map[k].selectivity_pct:.2f}%）"
-                        if scenario_map[k].point_estimate > 0
-                        else ""
-                    )
+sc_col1, sc_col2 = st.columns([2.2, 3.0])
+with sc_col1:
+    selected_sc_key = st.selectbox(
+        "选择围栏测试场景（支持自动热点 & 页面 2 手画联动）",
+        options=scenario_options,
+        format_func=lambda k: (
+            "✍️ 自定义 WKT 多边形"
+            if k == "custom"
+            else (
+                f"{scenario_map[k].name}"
+                + (
+                    f"（估算约 {scenario_map[k].point_estimate:,} 点 / {scenario_map[k].selectivity_pct:.2f}%）"
+                    if scenario_map[k].point_estimate > 0
+                    else ""
                 )
-            ),
-        )
-    if selected_sc_key == "custom":
-        with sc_col2:
-            active_wkt = st.text_area(
-                "输入 EPSG:4326 多边形 WKT",
-                value=scenarios[0].wkt,
-                height=72,
             )
-        active_scenario_name = "自定义多边形围栏"
-    else:
-        chosen_sc = scenario_map[selected_sc_key]
-        active_wkt = chosen_sc.wkt
-        active_scenario_name = chosen_sc.name
-        with sc_col2:
-            st.caption(f"**当前场景说明**：{chosen_sc.description}")
-            try:
-                gh_preview = polygon_wkt_to_geohash_ranges(active_wkt, max_cells=int(max_gh_cells))
-                st.caption(
-                    f"Z-Curve 预分解：精度 **P={gh_preview.precision}** · 覆盖 **{gh_preview.cell_count}** 网格 · "
-                    f"合并为 **{len(gh_preview.ranges)}** 段连续 B-tree 区间"
-                )
-            except Exception as exc:
-                st.warning(f"WKT 解析提示：{exc}")
+        ),
+    )
+if selected_sc_key == "custom":
+    with sc_col2:
+        active_wkt = st.text_area(
+            "输入 EPSG:4326 多边形 WKT",
+            value=scenarios[0].wkt,
+            height=72,
+        )
+    active_scenario_name = "自定义多边形围栏"
 else:
-    active_wkt = str((snapshot_data or {}).get("scenario_wkt", scenarios[0].wkt))
-    active_scenario_name = str((snapshot_data or {}).get("scenario_name", "快照场景"))
+    chosen_sc = scenario_map[selected_sc_key]
+    active_wkt = chosen_sc.wkt
+    active_scenario_name = chosen_sc.name
+    with sc_col2:
+        st.caption(f"**当前场景说明**：{chosen_sc.description}")
+        try:
+            gh_preview = polygon_wkt_to_geohash_ranges(active_wkt, max_cells=int(max_gh_cells))
+            st.caption(
+                f"Z-Curve 预分解：精度 **P={gh_preview.precision}** · 覆盖 **{gh_preview.cell_count}** 网格 · "
+                f"合并为 **{len(gh_preview.ranges)}** 段连续 B-tree 区间"
+            )
+        except Exception as exc:
+            st.warning(f"WKT 解析提示：{exc}")
 
 # ── 4 个核心实验室标签页 ───────────────────────────────────────────────────
 
@@ -671,7 +701,7 @@ tab_storage, tab_index, tab_write, tab_summary = st.tabs(
         "💾 1. 存储与分段 I/O",
         "🌳 2. 7 档索引对决",
         "⚡ 3. 并发写放大",
-        "🧭 4. 权衡总结与快照",
+        "🧭 4. 权衡总结与导出",
     ]
 )
 
@@ -682,22 +712,19 @@ with tab_storage:
         "消除重复索引干扰，在同一围栏下实测三类存储结构的物理体积、逻辑访问页数、粗筛假阳性率与平均外接框面积。"
     )
 
-    if use_snapshot and snapshot_data and snapshot_data.get("storage_rows"):
-        storage_df = pd.DataFrame(snapshot_data["storage_rows"])
-    else:
-        can_run_storage = bool(db_ready and bench_status and bench_status.points_ready)
-        if st.button(
-            "运行存储与分段 I/O 对照",
-            type="primary",
-            disabled=not can_run_storage,
-        ):
-            with st.spinner("正在执行三类存储结构的围栏查询与假阳性统计..."):
-                s_rows = run_storage_comparison(
-                    active_wkt, repeats=int(repeats), warmup=int(warmup)
-                )
-                st.session_state["d_storage_df"] = storage_rows_to_df(s_rows)
-                st.session_state["d_storage_scenario"] = active_scenario_name
-        storage_df = st.session_state.get("d_storage_df", pd.DataFrame())
+    can_run_storage = bool(db_ready and bench_status and bench_status.points_ready)
+    if st.button(
+        "运行存储与分段 I/O 对照",
+        type="primary",
+        disabled=not can_run_storage,
+    ):
+        with st.spinner("正在执行三类存储结构的围栏查询与假阳性统计..."):
+            s_rows = run_storage_comparison(
+                active_wkt, repeats=int(repeats), warmup=int(warmup)
+            )
+            st.session_state["d_storage_df"] = storage_rows_to_df(s_rows)
+            st.session_state["d_storage_scenario"] = active_scenario_name
+    storage_df = st.session_state.get("d_storage_df", pd.DataFrame())
 
     if storage_df.empty:
         st.info("点击上方按钮即可运行存储结构对比（需先在左侧初始化实验镜像表并构建轨迹段表）。")
@@ -782,75 +809,73 @@ with tab_storage:
 with tab_index:
     st.subheader("偏斜海域 7 档多维索引全景对决（严格控制变量 + 召回一致性校验）")
 
-    if use_snapshot and snapshot_data and snapshot_data.get("index_rows"):
-        index_df = pd.DataFrame(snapshot_data["index_rows"])
-        index_consistent = bool(snapshot_data.get("index_consistent", True))
-        skew_port_df = pd.DataFrame(snapshot_data.get("skew_port_rows", []))
-        skew_ocean_df = pd.DataFrame(snapshot_data.get("skew_ocean_rows", []))
-    else:
-        can_run_idx = bool(db_ready and bench_status and bench_status.points_ready)
-        btn_col1, btn_col2, _ = st.columns([1.4, 1.8, 2.0])
-        with btn_col1:
-            run_single_btn = st.button(
-                "一键运行当前场景 7 档对决",
-                type="primary",
-                disabled=not can_run_idx,
-                use_container_width=True,
-            )
-        with btn_col2:
-            has_skew_pair = "port_dense" in scenario_map and "ocean_sparse" in scenario_map
-            run_skew_btn = st.button(
-                "双场景对比：港口高密 vs 远洋稀疏",
-                disabled=not (can_run_idx and has_skew_pair),
-                use_container_width=True,
-            )
+    can_run_idx = bool(db_ready and bench_status and bench_status.points_ready)
+    btn_col1, btn_col2, _ = st.columns([1.4, 1.8, 2.0])
+    with btn_col1:
+        run_single_btn = st.button(
+            "一键运行当前场景 7 档对决",
+            type="primary",
+            disabled=not can_run_idx,
+            use_container_width=True,
+        )
+    with btn_col2:
+        has_skew_pair = "port_dense" in scenario_map and "ocean_sparse" in scenario_map
+        run_skew_btn = st.button(
+            "双场景对比：港口高密 vs 远洋稀疏",
+            disabled=not (can_run_idx and has_skew_pair),
+            use_container_width=True,
+        )
 
-        if run_single_btn:
-            try:
-                norm_wkt = normalize_polygon_wkt(active_wkt)
-                with st.spinner(f"正在【{active_scenario_name}】上运行 7 档索引基准测试（每档热身 {warmup} 次 + 采样 {repeats} 次）..."):
-                    rows, consistent = run_index_panorama(
-                        norm_wkt,
-                        repeats=int(repeats),
-                        warmup=int(warmup),
-                        max_geohash_cells=int(max_gh_cells),
-                    )
-                st.session_state["d_index_df"] = index_rows_to_df(rows)
-                st.session_state["d_index_consistent"] = consistent
-                st.session_state["d_index_scenario_name"] = active_scenario_name
-                st.session_state["d_index_scenario_wkt"] = norm_wkt
-            except Exception as exc:
-                st.error(f"索引测试失败：{exc}")
+    if run_single_btn:
+        try:
+            norm_wkt = normalize_polygon_wkt(active_wkt)
+            with st.spinner(f"正在【{active_scenario_name}】上运行 7 档索引基准测试（每档热身 {warmup} 次 + 采样 {repeats} 次）..."):
+                rows, consistent = run_index_panorama(
+                    norm_wkt,
+                    repeats=int(repeats),
+                    warmup=int(warmup),
+                    max_geohash_cells=int(max_gh_cells),
+                )
+            res_df = index_rows_to_df(rows)
+            st.session_state["d_index_df"] = res_df
+            st.session_state["d_index_consistent"] = consistent
+            st.session_state["d_index_scenario_name"] = active_scenario_name
+            st.session_state["d_index_scenario_wkt"] = norm_wkt
+            if selected_sc_key == "wide_region":
+                st.session_state["d_wide_region_df"] = res_df
+        except Exception as exc:
+            st.error(f"索引测试失败：{exc}")
 
-        if run_skew_btn and has_skew_pair:
-            try:
-                with st.spinner("正在分别测试【港口极高密区】与【远洋稀疏区】的 7 档索引表现..."):
-                    p_rows, p_ok = run_index_panorama(
-                        scenario_map["port_dense"].wkt,
-                        repeats=int(repeats),
-                        warmup=int(warmup),
-                        max_geohash_cells=int(max_gh_cells),
-                    )
-                    o_rows, o_ok = run_index_panorama(
-                        scenario_map["ocean_sparse"].wkt,
-                        repeats=int(repeats),
-                        warmup=int(warmup),
-                        max_geohash_cells=int(max_gh_cells),
-                    )
-                st.session_state["d_skew_port_df"] = index_rows_to_df(p_rows)
-                st.session_state["d_skew_ocean_df"] = index_rows_to_df(o_rows)
-                # 同时将港口高密区更新为当前主结果便于详情查看
-                st.session_state["d_index_df"] = st.session_state["d_skew_port_df"]
-                st.session_state["d_index_consistent"] = bool(p_ok and o_ok)
-                st.session_state["d_index_scenario_name"] = scenario_map["port_dense"].name
-                st.session_state["d_index_scenario_wkt"] = scenario_map["port_dense"].wkt
-            except Exception as exc:
-                st.error(f"双场景对比失败：{exc}")
+    if run_skew_btn and has_skew_pair:
+        try:
+            with st.spinner("正在分别测试【港口极高密区】与【远洋稀疏区】的 7 档索引表现..."):
+                p_rows, p_ok = run_index_panorama(
+                    scenario_map["port_dense"].wkt,
+                    repeats=int(repeats),
+                    warmup=int(warmup),
+                    max_geohash_cells=int(max_gh_cells),
+                )
+                o_rows, o_ok = run_index_panorama(
+                    scenario_map["ocean_sparse"].wkt,
+                    repeats=int(repeats),
+                    warmup=int(warmup),
+                    max_geohash_cells=int(max_gh_cells),
+                )
+            st.session_state["d_skew_port_df"] = index_rows_to_df(p_rows)
+            st.session_state["d_skew_ocean_df"] = index_rows_to_df(o_rows)
+            # 同时将港口高密区更新为当前主结果便于详情查看
+            st.session_state["d_index_df"] = st.session_state["d_skew_port_df"]
+            st.session_state["d_index_consistent"] = bool(p_ok and o_ok)
+            st.session_state["d_index_scenario_name"] = scenario_map["port_dense"].name
+            st.session_state["d_index_scenario_wkt"] = scenario_map["port_dense"].wkt
+        except Exception as exc:
+            st.error(f"双场景对比失败：{exc}")
 
-        index_df = st.session_state.get("d_index_df", pd.DataFrame())
-        index_consistent = bool(st.session_state.get("d_index_consistent", True))
-        skew_port_df = st.session_state.get("d_skew_port_df", pd.DataFrame())
-        skew_ocean_df = st.session_state.get("d_skew_ocean_df", pd.DataFrame())
+    index_df = st.session_state.get("d_index_df", pd.DataFrame())
+    index_consistent = bool(st.session_state.get("d_index_consistent", True))
+    skew_port_df = st.session_state.get("d_skew_port_df", pd.DataFrame())
+    skew_ocean_df = st.session_state.get("d_skew_ocean_df", pd.DataFrame())
+    wide_region_df = st.session_state.get("d_wide_region_df", pd.DataFrame())
 
     if index_df.empty:
         st.info("点击上方按钮运行 7 档空间索引对决（无索引 / 复合 B-tree / Z-Curve Geohash / GiST / SP-GiST / 未聚簇 BRIN / 空间聚簇 BRIN）。")
@@ -947,7 +972,15 @@ with tab_index:
             if isinstance(raw_plan, dict) and raw_plan:
                 st.code(json.dumps(raw_plan, ensure_ascii=False, indent=2)[:5000], language="json")
             else:
-                st.caption("该快照记录未包含原始 JSON 计划。")
+                st.caption("当前记录未包含原始 JSON 计划。")
+
+        if not wide_region_df.empty:
+            with st.expander("🌊 跨海大围栏（低选择度）7 档对照结果"):
+                wide_disp = wide_region_df[
+                    ["label", "exact_hits", "median_ms", "total_buffer_blocks", "scan_summary"]
+                ].copy()
+                wide_disp.columns = ["索引类型", "精确命中", "中位耗时(ms)", "总访问页", "实际扫描算子"]
+                st.dataframe(wide_disp, use_container_width=True, hide_index=True)
 
 # ── Tab 3: 高频并发写放大压测 ─────────────────────────────────────────────
 with tab_write:
@@ -957,48 +990,46 @@ with tab_write:
         "并精确统计吞吐量、P50/P95 事务延迟、索引体积比与 PostgreSQL WAL 写放大字节数。"
     )
 
-    if use_snapshot and snapshot_data and snapshot_data.get("write_rows"):
-        write_df = pd.DataFrame(snapshot_data["write_rows"])
-    else:
-        wc1, wc2, wc3, wc4 = st.columns(4)
-        w_rows_cnt = wc1.slider("总写入行数", min_value=20_000, max_value=300_000, value=150_000, step=10_000)
-        w_threads = wc2.select_slider("并发写入线程数", options=[1, 2, 4, 8, 16], value=8)
-        w_batch = wc3.select_slider("单事务批量大小", options=[200, 500, 1000, 2000, 5000], value=2000)
-        w_sync = wc4.toggle(
-            "synchronous_commit = on",
-            value=False,
-            help="关闭可剥离磁盘单次 fsync 干扰，清晰暴露空间索引维护与页分裂开销；开启可观测严格持久化的 WAL 刷盘瓶颈。",
-        )
+    wc1, wc2, wc3, wc4 = st.columns(4)
+    w_rows_cnt = wc1.slider("总写入行数", min_value=20_000, max_value=300_000, value=150_000, step=10_000)
+    w_threads = wc2.select_slider("并发写入线程数", options=[1, 2, 4, 8, 16], value=8)
+    w_batch = wc3.select_slider("单事务批量大小", options=[200, 500, 1000, 2000, 5000], value=2000)
+    w_sync = wc4.toggle(
+        "synchronous_commit = on",
+        value=False,
+        help="关闭可剥离磁盘单次 fsync 干扰，清晰暴露空间索引维护与页分裂开销；开启可观测严格持久化的 WAL 刷盘瓶颈。",
+    )
 
-        selected_profiles = st.multiselect(
-            "选择要对照的写入索引负载",
-            options=[p["key"] for p in WRITE_PROFILES],
-            default=[p["key"] for p in WRITE_PROFILES],
-            format_func=lambda k: next(p["label"] for p in WRITE_PROFILES if p["key"] == k),
-        )
+    selected_profiles = st.multiselect(
+        "选择要对照的写入索引负载",
+        options=[p["key"] for p in WRITE_PROFILES],
+        default=[p["key"] for p in WRITE_PROFILES],
+        format_func=lambda k: next(p["label"] for p in WRITE_PROFILES if p["key"] == k),
+    )
 
-        if st.button(
-            "启动多线程并发写入压测",
-            type="primary",
-            disabled=(not db_ready or not selected_profiles),
-        ):
-            prog = st.progress(0.0, text="准备并发写入模板...")
-            try:
-                w_cfg = WriteBenchConfig(
-                    total_rows=int(w_rows_cnt),
-                    concurrency=int(w_threads),
-                    batch_size=int(w_batch),
-                    synchronous_commit=bool(w_sync),
-                    profiles=tuple(selected_profiles),
-                )
-                w_results = run_write_stress_benchmark(
-                    w_cfg,
-                    progress_cb=lambda r, m: prog.progress(r, text=m),
-                )
-                st.session_state["d_write_df"] = write_rows_to_df(w_results)
-            except Exception as exc:
-                st.error(f"并发写入压测失败：{exc}")
-        write_df = st.session_state.get("d_write_df", pd.DataFrame())
+    if st.button(
+        "启动多线程并发写入压测",
+        type="primary",
+        disabled=(not db_ready or not selected_profiles),
+    ):
+        prog = st.progress(0.0, text="准备并发写入模板...")
+        try:
+            w_cfg = WriteBenchConfig(
+                total_rows=int(w_rows_cnt),
+                concurrency=int(w_threads),
+                batch_size=int(w_batch),
+                synchronous_commit=bool(w_sync),
+                brin_pages_per_range=int(brin_ppr),
+                profiles=tuple(selected_profiles),
+            )
+            w_results = run_write_stress_benchmark(
+                w_cfg,
+                progress_cb=lambda r, m: prog.progress(r, text=m),
+            )
+            st.session_state["d_write_df"] = write_rows_to_df(w_results)
+        except Exception as exc:
+            st.error(f"并发写入压测失败：{exc}")
+    write_df = st.session_state.get("d_write_df", pd.DataFrame())
 
     if write_df.empty:
         st.info("设置并发参数后点击上方按钮启动压测。建议先用默认参数（150,000 行 / 8 线程 / 每批 2,000 行流式 COPY / sync=off）观测吞吐衰减与 WAL 写放大。")
@@ -1012,7 +1043,7 @@ with tab_write:
         base_rps = float(none_rows["throughput_rps"].iloc[0]) if not none_rows.empty else float(write_df["throughput_rps"].max())
         base_wal = float(none_rows["wal_bytes"].iloc[0]) if not none_rows.empty else float(write_df["wal_bytes"].min())
 
-        wk1.metric("无索引吞吐上限", f"{base_rps:,.0f} rps")
+        wk1.metric("无空间索引（仅主键）", f"{base_rps:,.0f} rps")
         if not brin_rows.empty:
             br = float(brin_rows["throughput_rps"].iloc[0])
             wk2.metric("时间 BRIN 吞吐", f"{br:,.0f} rps", delta=f"留存 {br / max(base_rps, 1) * 100:.0f}%")
@@ -1067,9 +1098,9 @@ with tab_write:
         ]
         st.dataframe(disp_w, use_container_width=True, hide_index=True)
 
-# ── Tab 4: 读写权衡总结与快照导出 ──────────────────────────────────────────
+# ── Tab 4: 读写权衡总结与报告导出 ──────────────────────────────────────────
 with tab_summary:
-    st.subheader("综合架构结论：读写权衡象限与离线快照归档")
+    st.subheader("综合架构结论：读写权衡象限与报告数据导出")
 
     cur_storage_df = storage_df if "storage_df" in locals() else pd.DataFrame()
     cur_index_df = index_df if "index_df" in locals() else pd.DataFrame()
@@ -1078,6 +1109,11 @@ with tab_summary:
     quad_fig = _build_tradeoff_quadrant(cur_index_df, cur_write_df)
     if quad_fig is not None:
         st.plotly_chart(quad_fig, use_container_width=True)
+        st.caption(
+            "注：圆形点为同构索引直测结果；菱形点为**读/写组合示意**——"
+            "「空间聚簇 BRIN」以聚簇读耗时搭配热表时间 BRIN 写吞吐（冷热分离离线按 Geohash 重排，不可直接用于实时乱序写），"
+            "「过度叠加 4 索引」写吞吐为实测 4 索引叠加值、读耗时借用单 GiST 实测值。"
+        )
     else:
         st.info("同时运行「标签页 2（7 档空间索引）」与「标签页 3（并发写压测）」后，此处将自动绘制读写权衡散点象限图。")
 
@@ -1091,10 +1127,20 @@ with tab_summary:
     )
 
     st.divider()
-    st.subheader("实验快照与报告数据导出")
+    st.subheader("实验报告数据导出")
 
+    cur_dataset_rows = int(bench_status.bench_points_rows) if bench_status else 0
+    export_metadata: dict[str, Any] = {}
+    if db_ready:
+        try:
+            export_metadata = collect_dataset_metadata()
+        except Exception:
+            export_metadata = {}
+
+    cur_wide_df = wide_region_df if "wide_region_df" in locals() else pd.DataFrame()
     export_payload = {
-        "dataset_rows": int(bench_status.bench_points_rows) if bench_status else 0,
+        "dataset_rows": cur_dataset_rows,
+        "dataset_metadata": export_metadata,
         "scenario_name": st.session_state.get("d_index_scenario_name", active_scenario_name),
         "scenario_wkt": st.session_state.get("d_index_scenario_wkt", active_wkt),
         "index_consistent": bool(st.session_state.get("d_index_consistent", True)),
@@ -1110,27 +1156,17 @@ with tab_summary:
             if "d_skew_ocean_df" in st.session_state and not st.session_state["d_skew_ocean_df"].empty
             else []
         ),
+        "wide_region_rows": cur_wide_df.to_dict(orient="records") if not cur_wide_df.empty else [],
         "write_rows": cur_write_df.to_dict(orient="records") if not cur_write_df.empty else [],
     }
     has_any_result = any(
         bool(export_payload[k]) for k in ("storage_rows", "index_rows", "write_rows")
     )
 
-    ex_col1, ex_col2 = st.columns(2)
-    with ex_col1:
-        if st.button(
-            "💾 保存本地快照 (benchmark_snapshot.json)",
-            disabled=(use_snapshot or not has_any_result),
-            use_container_width=True,
-        ):
-            saved_path = save_benchmark_snapshot(export_payload, DEFAULT_SNAPSHOT_PATH)
-            st.success(f"已保存到 `{saved_path.relative_to(PROJECT_ROOT)}`，答辩离线兜底已就绪。")
-    with ex_col2:
-        st.download_button(
-            "📥 下载实验报告数据 (JSON)",
-            data=json.dumps(export_payload, ensure_ascii=False, indent=2, default=str).encode("utf-8"),
-            file_name="ais_db_benchmark_report.json",
-            mime="application/json",
-            disabled=not has_any_result,
-            use_container_width=True,
-        )
+    st.download_button(
+        "📥 下载本次实测报告数据 (JSON)",
+        data=json.dumps(export_payload, ensure_ascii=False, indent=2, default=str).encode("utf-8"),
+        file_name="ais_db_benchmark_report.json",
+        mime="application/json",
+        disabled=not has_any_result,
+    )

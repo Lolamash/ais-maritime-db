@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -24,12 +25,13 @@ def _psycopg_dsn(sqlalchemy_url: str) -> str:
     return sqlalchemy_url.replace("postgresql+psycopg://", "postgresql://", 1)
 
 
-def _profile_index_ddls(profile_key: str) -> list[str]:
+def _profile_index_ddls(profile_key: str, *, brin_pages_per_range: int = 64) -> list[str]:
+    ppr = max(int(brin_pages_per_range), 1)
     if profile_key == "none":
         return []
     if profile_key == "brin_time":
         return [
-            f"CREATE INDEX idx_bw_brin_time ON {WRITE_TARGET_TABLE} USING BRIN (base_datetime) WITH (pages_per_range = 32)"
+            f"CREATE INDEX idx_bw_brin_time ON {WRITE_TARGET_TABLE} USING BRIN (base_datetime) WITH (pages_per_range = {ppr})"
         ]
     if profile_key == "gist":
         return [
@@ -141,11 +143,60 @@ def _wal_diff_bytes(conn, start_lsn: str | None, end_lsn: str | None) -> int:
         return 0
 
 
+def _escape_copy_text(value: str) -> str:
+    """转义 PostgreSQL COPY text 格式保留字符。"""
+    return (
+        value.replace("\\", "\\\\")
+        .replace("\t", "\\t")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+
+
+def _format_optional_float(val: float | None) -> str:
+    if val is None or (isinstance(val, float) and math.isnan(val)):
+        return r"\N"
+    return f"{float(val):.4f}"
+
+
+def _serialize_batch_to_copy_bytes(batch: list[tuple]) -> bytes:
+    """将单个写入批次预序列化为 PostgreSQL COPY TEXT (TSV) 字节块。
+
+    在压测计时之前完成 EWKT 拼接与文本编码，使每个工作线程每批仅执行 1 次
+    `copy.write(batch_bytes)`，彻底摆脱逐行 `copy.write_row()` 导致的 Python GIL 限流。
+    """
+    lines: list[str] = []
+    for mmsi, ts, lon, lat, sog, cog, geohash in batch:
+        ts_s = ts.isoformat() if isinstance(ts, datetime) else _escape_copy_text(str(ts))
+        lon_f = float(lon)
+        lat_f = float(lat)
+        sog_s = _format_optional_float(sog)
+        cog_s = _format_optional_float(cog)
+        gh_s = r"\N" if geohash is None else _escape_copy_text(str(geohash))
+        lines.append(
+            f"{int(mmsi)}\t{ts_s}\t{lon_f:.6f}\t{lat_f:.6f}\t{sog_s}\t{cog_s}\t"
+            f"SRID=4326;POINT({lon_f:.6f} {lat_f:.6f})\t{gh_s}\n"
+        )
+    return "".join(lines).encode("utf-8")
+
+
+def _build_worker_copy_payloads(
+    worker_batches: list[list[list[tuple]]],
+) -> list[list[bytes]]:
+    """将各工作线程批次预先编码为 COPY 字节块列表（全部位于压测起跑计时之前）。"""
+    return [
+        [_serialize_batch_to_copy_bytes(batch) for batch in batches]
+        for batches in worker_batches
+        if batches
+    ]
+
+
 def _run_worker_inserts(
     dsn: str,
-    batches: list[list[tuple]],
+    payload_batches: list[bytes],
     synchronous_commit: bool,
-) -> list[float]:
+    start_barrier: threading.Barrier | None = None,
+) -> tuple[list[float], float, float]:
     import psycopg
 
     copy_sql = (
@@ -155,26 +206,27 @@ def _run_worker_inserts(
     sync_val = "on" if synchronous_commit else "off"
     latencies_ms: list[float] = []
 
-    # 预先组装好行元组，剥离 Python 字符串格式化与 SQL 语法解析开销，纯测 PostgreSQL 写入与索引维护代价
-    prepared_batches = [
-        [
-            (r[0], r[1], r[2], r[3], r[4], r[5], f"SRID=4326;POINT({r[2]:.6f} {r[3]:.6f})", r[6])
-            for r in batch
-        ]
-        for batch in batches
-    ]
-
-    with psycopg.connect(dsn, autocommit=False) as conn:
-        with conn.cursor() as cur:
-            for prep_batch in prepared_batches:
-                t0 = time.perf_counter()
-                cur.execute(f"SET LOCAL synchronous_commit = {sync_val}")
-                with cur.copy(copy_sql) as copy:
-                    for row in prep_batch:
-                        copy.write_row(row)
+    try:
+        with psycopg.connect(dsn, autocommit=False) as conn:
+            with conn.cursor() as cur:
+                # 建连与会话参数设置全部在屏障前完成，彻底剥离 TCP 握手与 SET 往返开销
+                cur.execute(f"SET synchronous_commit = {sync_val}")
                 conn.commit()
-                latencies_ms.append((time.perf_counter() - t0) * 1000.0)
-    return latencies_ms
+                if start_barrier is not None:
+                    start_barrier.wait(timeout=30.0)
+                w_start = time.perf_counter()
+                for batch_bytes in payload_batches:
+                    t0 = time.perf_counter()
+                    with cur.copy(copy_sql) as copy:
+                        copy.write(batch_bytes)
+                    conn.commit()
+                    latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                w_end = time.perf_counter()
+    except Exception:
+        if start_barrier is not None:
+            start_barrier.abort()
+        raise
+    return latencies_ms, w_start, w_end
 
 
 def run_write_stress_benchmark(
@@ -198,6 +250,8 @@ def run_write_stress_benchmark(
         concurrency=concurrency,
         batch_size=batch_size,
     )
+    # 提前完成全部 EWKT 与 TSV 字节块序列化，所有索引档位复用同一份载荷
+    worker_payloads = _build_worker_copy_payloads(worker_batches)
 
     results: list[WriteBenchRow] = []
     n_profiles = len(config.profiles)
@@ -227,23 +281,37 @@ def run_write_stress_benchmark(
                         """
                     )
                 )
-                for ddl in _profile_index_ddls(profile_key):
+                for ddl in _profile_index_ddls(
+                    profile_key, brin_pages_per_range=config.brin_pages_per_range
+                ):
                     conn.execute(text(ddl))
 
             with eng.connect() as conn:
                 start_lsn = _current_wal_lsn(conn)
 
-            t_start = time.perf_counter()
+            active_workers = len(worker_payloads)
+            start_barrier = threading.Barrier(active_workers) if active_workers > 1 else None
+
             all_latencies: list[float] = []
-            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            w_starts: list[float] = []
+            w_ends: list[float] = []
+            with ThreadPoolExecutor(max_workers=max(active_workers, 1)) as pool:
                 futures = [
-                    pool.submit(_run_worker_inserts, dsn, wb, config.synchronous_commit)
-                    for wb in worker_batches
-                    if wb
+                    pool.submit(
+                        _run_worker_inserts,
+                        dsn,
+                        payload,
+                        config.synchronous_commit,
+                        start_barrier,
+                    )
+                    for payload in worker_payloads
                 ]
                 for fut in futures:
-                    all_latencies.extend(fut.result())
-            elapsed_sec = max(time.perf_counter() - t_start, 1e-6)
+                    lats, ws, we = fut.result()
+                    all_latencies.extend(lats)
+                    w_starts.append(ws)
+                    w_ends.append(we)
+            elapsed_sec = max((max(w_ends) - min(w_starts)) if w_starts else 0.0, 1e-6)
 
             with eng.connect() as conn:
                 end_lsn = _current_wal_lsn(conn)

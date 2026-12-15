@@ -61,6 +61,15 @@ class BenchTableStatus:
     def in_sync_with_source(self) -> bool:
         return self.points_ready and self.bench_points_rows == self.source_points
 
+    @property
+    def brin_pages_per_range(self) -> int | None:
+        meta_by_tbl = {str(r.get("table_name")): r for r in self.meta_rows}
+        for tbl in ("bench_pts_brin_clustered", "bench_pts_brin_raw"):
+            val = meta_by_tbl.get(tbl, {}).get("pages_per_range")
+            if val is not None:
+                return int(val)
+        return None
+
 
 def _ensure_meta_table(conn) -> None:
     conn.execute(
@@ -220,15 +229,56 @@ def load_index_meta_map(engine: Engine | None = None) -> dict[str, dict[str, Any
         return {str(r["table_name"]): dict(r) for r in rows}
 
 
+def collect_dataset_metadata(engine: Engine | None = None) -> dict[str, Any]:
+    """采集当前库的版本、数据规模、时空跨度与 BRIN 参数元数据（供报告与快照导出共用）。"""
+    eng = engine or get_engine()
+    with eng.connect() as conn:
+        row = conn.execute(
+            text(
+                """
+                SELECT
+                    version() AS pg_version,
+                    PostGIS_Version() AS postgis_version,
+                    count(*)::bigint AS total_points,
+                    count(DISTINCT mmsi)::bigint AS distinct_vessels,
+                    min(base_datetime)::text AS first_observed_at,
+                    max(base_datetime)::text AS last_observed_at,
+                    round(min(lon)::numeric, 4)::double precision AS lon_min,
+                    round(max(lon)::numeric, 4)::double precision AS lon_max,
+                    round(min(lat)::numeric, 4)::double precision AS lat_min,
+                    round(max(lat)::numeric, 4)::double precision AS lat_max
+                FROM ais_points
+                """
+            )
+        ).mappings().one()
+    meta_map = load_index_meta_map(eng)
+    brin_ppr: int | None = None
+    for tbl in ("bench_pts_brin_clustered", "bench_pts_brin_raw"):
+        val = meta_map.get(tbl, {}).get("pages_per_range")
+        if val is not None:
+            brin_ppr = int(val)
+            break
+    return {
+        "source_publisher": "NOAA / BOEM MarineCadastre",
+        "source_url": "https://coast.noaa.gov/htdata/CMSP/AISDataHandler/2023/AIS_2023_01_01.zip",
+        "cache_note": "热身 1 次后取 5 次中位数，访问页数为 Shared Hit + Shared Read（8KB/页）",
+        "brin_pages_per_range": brin_ppr,
+        **dict(row),
+    }
+
+
 def setup_benchmark_tables(
     *,
     engine: Engine | None = None,
     max_rows: int | None = None,
-    pages_per_range: int = 32,
+    pages_per_range: int = 64,
     include_segments: bool = True,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """从 ais_points / ais_segments_* 派生全套隔离实验镜像表并建好索引。"""
+    """从 ais_points / ais_segments_* 派生全套隔离实验镜像表并建好索引。
+
+    每张镜像表与对应索引均在独立事务中提交，避免百万行构建中途异常时整批回滚。
+    """
     eng = engine or get_engine()
     pages_per_range = max(int(pages_per_range), 1)
     limit_sql = f"LIMIT {int(max_rows)}" if max_rows and int(max_rows) > 0 else ""
@@ -238,15 +288,16 @@ def setup_benchmark_tables(
             progress_cb(min(max(ratio, 0.0), 1.0), msg)
 
     records: list[dict[str, Any]] = []
+
     with eng.begin() as conn:
         src_count = int(conn.execute(text("SELECT count(*) FROM ais_points")).scalar() or 0)
         if src_count == 0:
             raise RuntimeError("ais_points 表为空，请先运行 scripts/ingest_ais.py 导入数据。")
-
         _ensure_meta_table(conn)
 
-        # 1. 基线无索引窄表（严格按时间顺序落盘，还原真实流式写入物理序）
-        _notify(0.08, "1/9 构建基线无索引点表 bench_pts_noidx...")
+    # 1. 基线无索引窄表（严格按时间顺序落盘，还原真实流式写入物理序）
+    _notify(0.08, "1/9 构建基线无索引点表 bench_pts_noidx...")
+    with eng.begin() as conn:
         conn.execute(text("DROP TABLE IF EXISTS bench_pts_noidx"))
         conn.execute(
             text(
@@ -277,57 +328,58 @@ def setup_benchmark_tables(
             )
         )
 
-        # 2~6. 其余 5 张非聚簇点表（从 bench_pts_noidx 原序克隆，保证行序与数据完全一致）
-        unclustered_specs = [
-            (
-                0.20,
-                "2/9 构建复合 B-tree (lon, lat) 实验表...",
-                "bench_pts_btree",
-                "btree",
-                "idx_bench_pts_btree",
-                "CREATE INDEX idx_bench_pts_btree ON bench_pts_btree (lon, lat)",
-                None,
-            ),
-            (
-                0.32,
-                "3/9 构建 Z-Curve Geohash B-tree 实验表...",
-                "bench_pts_geohash",
-                "geohash",
-                "idx_bench_pts_geohash",
-                'CREATE INDEX idx_bench_pts_geohash ON bench_pts_geohash (geohash COLLATE "C")',
-                None,
-            ),
-            (
-                0.46,
-                "4/9 构建 GiST (R-Tree) 实验表...",
-                "bench_pts_gist",
-                "gist",
-                "idx_bench_pts_gist",
-                "CREATE INDEX idx_bench_pts_gist ON bench_pts_gist USING GIST (geom)",
-                None,
-            ),
-            (
-                0.60,
-                "5/9 构建 SP-GiST (4D 空间划分树) 实验表...",
-                "bench_pts_spgist",
-                "spgist",
-                "idx_bench_pts_spgist",
-                "CREATE INDEX idx_bench_pts_spgist ON bench_pts_spgist USING SPGIST (geom)",
-                None,
-            ),
-            (
-                0.70,
-                f"6/9 构建未聚簇 BRIN (pages_per_range={pages_per_range}) 实验表...",
-                "bench_pts_brin_raw",
-                "brin_raw",
-                "idx_bench_pts_brin_raw",
-                f"CREATE INDEX idx_bench_pts_brin_raw ON bench_pts_brin_raw USING BRIN (geom) WITH (pages_per_range = {pages_per_range})",
-                pages_per_range,
-            ),
-        ]
+    # 2~6. 其余 5 张非聚簇点表（从 bench_pts_noidx 原序克隆，每表独立提交）
+    unclustered_specs = [
+        (
+            0.20,
+            "2/9 构建复合 B-tree (lon, lat) 实验表...",
+            "bench_pts_btree",
+            "btree",
+            "idx_bench_pts_btree",
+            "CREATE INDEX idx_bench_pts_btree ON bench_pts_btree (lon, lat)",
+            None,
+        ),
+        (
+            0.32,
+            "3/9 构建 Z-Curve Geohash B-tree 实验表...",
+            "bench_pts_geohash",
+            "geohash",
+            "idx_bench_pts_geohash",
+            'CREATE INDEX idx_bench_pts_geohash ON bench_pts_geohash (geohash COLLATE "C")',
+            None,
+        ),
+        (
+            0.46,
+            "4/9 构建 GiST (R-Tree) 实验表...",
+            "bench_pts_gist",
+            "gist",
+            "idx_bench_pts_gist",
+            "CREATE INDEX idx_bench_pts_gist ON bench_pts_gist USING GIST (geom)",
+            None,
+        ),
+        (
+            0.60,
+            "5/9 构建 SP-GiST (4D 空间划分树) 实验表...",
+            "bench_pts_spgist",
+            "spgist",
+            "idx_bench_pts_spgist",
+            "CREATE INDEX idx_bench_pts_spgist ON bench_pts_spgist USING SPGIST (geom)",
+            None,
+        ),
+        (
+            0.70,
+            f"6/9 构建未聚簇 BRIN (pages_per_range={pages_per_range}) 实验表...",
+            "bench_pts_brin_raw",
+            "brin_raw",
+            "idx_bench_pts_brin_raw",
+            f"CREATE INDEX idx_bench_pts_brin_raw ON bench_pts_brin_raw USING BRIN (geom) WITH (pages_per_range = {pages_per_range})",
+            pages_per_range,
+        ),
+    ]
 
-        for prog, msg, tbl, idx_key, idx_name, ddl, ppr in unclustered_specs:
-            _notify(prog, msg)
+    for prog, msg, tbl, idx_key, idx_name, ddl, ppr in unclustered_specs:
+        _notify(prog, msg)
+        with eng.begin() as conn:
             conn.execute(text(f"DROP TABLE IF EXISTS {tbl}"))
             conn.execute(text(f"CREATE TABLE {tbl} AS SELECT * FROM bench_pts_noidx"))
             t0 = time.perf_counter()
@@ -345,8 +397,9 @@ def setup_benchmark_tables(
                 )
             )
 
-        # 7. Geohash 空间聚簇 BRIN（物理按 Z-Curve 排序落盘）
-        _notify(0.80, f"7/9 构建空间聚簇 BRIN (ORDER BY geohash, pages_per_range={pages_per_range})...")
+    # 7. Geohash 空间聚簇 BRIN（物理按 Z-Curve 排序落盘，独立提交）
+    _notify(0.80, f"7/9 构建空间聚簇 BRIN (ORDER BY geohash, pages_per_range={pages_per_range})...")
+    with eng.begin() as conn:
         conn.execute(text("DROP TABLE IF EXISTS bench_pts_brin_clustered"))
         conn.execute(
             text(
@@ -382,27 +435,28 @@ def setup_benchmark_tables(
             )
         )
 
-        # 8~9. 轨迹段实验镜像表（用于实验一：散点 vs 固定分段 vs 自适应分段）
-        if include_segments:
-            seg_specs = [
-                (
-                    0.88,
-                    "8/9 构建固定轨迹段 GiST 实验表 bench_seg_fixed_gist...",
-                    "ais_segments_fixed",
-                    "bench_seg_fixed_gist",
-                    "seg_fixed",
-                    "idx_bench_seg_fixed_gist",
-                ),
-                (
-                    0.95,
-                    "9/9 构建自适应轨迹段 GiST 实验表 bench_seg_adaptive_gist...",
-                    "ais_segments_adaptive",
-                    "bench_seg_adaptive_gist",
-                    "seg_adaptive",
-                    "idx_bench_seg_adaptive_gist",
-                ),
-            ]
-            for prog, msg, src_tbl, dst_tbl, idx_key, idx_name in seg_specs:
+    # 8~9. 轨迹段实验镜像表（每表独立提交，用于实验一：散点 vs 固定分段 vs 自适应分段）
+    if include_segments:
+        seg_specs = [
+            (
+                0.88,
+                "8/9 构建固定轨迹段 GiST 实验表 bench_seg_fixed_gist...",
+                "ais_segments_fixed",
+                "bench_seg_fixed_gist",
+                "seg_fixed",
+                "idx_bench_seg_fixed_gist",
+            ),
+            (
+                0.95,
+                "9/9 构建自适应轨迹段 GiST 实验表 bench_seg_adaptive_gist...",
+                "ais_segments_adaptive",
+                "bench_seg_adaptive_gist",
+                "seg_adaptive",
+                "idx_bench_seg_adaptive_gist",
+            ),
+        ]
+        for prog, msg, src_tbl, dst_tbl, idx_key, idx_name in seg_specs:
+            with eng.begin() as conn:
                 seg_cnt = int(conn.execute(text(f"SELECT count(*) FROM {src_tbl}")).scalar() or 0)
                 if seg_cnt <= 0:
                     continue
@@ -446,7 +500,7 @@ def drop_benchmark_tables(engine: Engine | None = None) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-rows", type=int, default=None, help="最多截取前 N 行 ais_points 建实验表")
-    parser.add_argument("--pages-per-range", type=int, default=32, help="BRIN 索引的 pages_per_range 参数")
+    parser.add_argument("--pages-per-range", type=int, default=64, help="BRIN 索引的 pages_per_range 参数（默认 64）")
     parser.add_argument("--no-segments", action="store_true", help="跳过轨迹段镜像表构建")
     parser.add_argument("--drop", action="store_true", help="删除全部 bench_* 实验表")
     return parser.parse_args()

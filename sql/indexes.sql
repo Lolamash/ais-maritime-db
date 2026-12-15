@@ -19,7 +19,7 @@
 -- CREATE INDEX IF NOT EXISTS idx_ais_segments_adaptive_gist
 --     ON ais_segments_adaptive USING GIST (geom);
 -- CREATE INDEX IF NOT EXISTS idx_ais_points_brin_time
---     ON ais_points USING BRIN (base_datetime) WITH (pages_per_range = 32);
+--     ON ais_points USING BRIN (base_datetime) WITH (pages_per_range = 64);
 
 -- -----------------------------------------------------------------------------
 -- B. 隔离实验镜像表（bench_pts_*）7 档多维索引规范
@@ -49,13 +49,13 @@
 
 -- 6. BRIN（未聚簇 / 按时间写入序，用于验证缺乏空间局部性时的剪枝退化）
 -- CREATE INDEX idx_bench_pts_brin_raw
---     ON bench_pts_brin_raw USING BRIN (geom) WITH (pages_per_range = 32);
+--     ON bench_pts_brin_raw USING BRIN (geom) WITH (pages_per_range = 64);
 
 -- 7. BRIN（空间聚簇 / 先按 Geohash 物理重排落盘，验证 KB 级索引的高剪枝能力）
 -- CREATE TABLE bench_pts_brin_clustered AS
 -- SELECT * FROM bench_pts_noidx ORDER BY geohash COLLATE "C", base_datetime, id;
 -- CREATE INDEX idx_bench_pts_brin_clustered
---     ON bench_pts_brin_clustered USING BRIN (geom) WITH (pages_per_range = 32);
+--     ON bench_pts_brin_clustered USING BRIN (geom) WITH (pages_per_range = 64);
 
 -- -----------------------------------------------------------------------------
 -- C. 存储结构对照表（bench_seg_*）轨迹段 GiST 索引

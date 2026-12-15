@@ -86,8 +86,8 @@ STORAGE_VARIANTS: tuple[dict[str, str], ...] = (
 WRITE_PROFILES: tuple[dict[str, str], ...] = (
     {
         "key": "none",
-        "label": "无空间索引（仅堆表）",
-        "desc": "写入吞吐上限基线，无二级索引维护开销",
+        "label": "无空间索引（仅主键）",
+        "desc": "写入吞吐上限基线，仅保留自增主键 B-tree，无空间/二级索引维护开销",
     },
     {
         "key": "brin_time",
@@ -239,6 +239,7 @@ class WriteBenchConfig:
     concurrency: int = 8
     batch_size: int = 2_000
     synchronous_commit: bool = False
+    brin_pages_per_range: int = 64
     profiles: tuple[str, ...] = ("none", "brin_time", "gist", "multi_index")
 
 
