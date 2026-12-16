@@ -234,6 +234,11 @@ def _haversine_m_vec(
     return 2.0 * EARTH_RADIUS_M * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
 
 
+def _to_utc_timestamp(dt: object) -> pd.Timestamp:
+    ts = pd.Timestamp(dt)
+    return ts.tz_convert("UTC") if ts.tzinfo is not None else ts.tz_localize("UTC")
+
+
 def detect_collisions_local(
     frame: pd.DataFrame,
     config: CollisionConfig,
@@ -253,9 +258,9 @@ def detect_collisions_local(
     if config.min_sog > 0:
         data = data[data["sog"].fillna(-1.0) >= config.min_sog]
     if config.start_time is not None:
-        data = data[data["base_datetime"] >= pd.Timestamp(config.start_time, tz="UTC")]
+        data = data[data["base_datetime"] >= _to_utc_timestamp(config.start_time)]
     if config.end_time is not None:
-        data = data[data["base_datetime"] <= pd.Timestamp(config.end_time, tz="UTC")]
+        data = data[data["base_datetime"] <= _to_utc_timestamp(config.end_time)]
 
     if data.empty:
         return CollisionRunResult(
@@ -375,9 +380,23 @@ def detect_collisions_local(
     )
 
 
-def load_pair_tracks_postgis(mmsi_1: int, mmsi_2: int) -> pd.DataFrame:
-    """从 PostGIS 读取指定船对的完整轨迹点（用于地图定位与距离曲线）。"""
-    sql = """
+def load_pair_tracks_postgis(
+    mmsi_1: int,
+    mmsi_2: int,
+    *,
+    start_time: object | None = None,
+    end_time: object | None = None,
+) -> pd.DataFrame:
+    """从 PostGIS 读取指定船对的轨迹点（用于地图定位与距离曲线）。"""
+    clauses = ["mmsi IN (:m1, :m2)"]
+    params: dict[str, object] = {"m1": int(mmsi_1), "m2": int(mmsi_2)}
+    if start_time is not None:
+        clauses.append("base_datetime >= :start_time")
+        params["start_time"] = start_time
+    if end_time is not None:
+        clauses.append("base_datetime <= :end_time")
+        params["end_time"] = end_time
+    sql = f"""
     SELECT
         mmsi,
         COALESCE(vessel_name, mmsi::text) AS vessel_name,
@@ -387,11 +406,11 @@ def load_pair_tracks_postgis(mmsi_1: int, mmsi_2: int) -> pd.DataFrame:
         sog,
         cog
     FROM ais_points
-    WHERE mmsi IN (:m1, :m2)
+    WHERE {' AND '.join(clauses)}
     ORDER BY mmsi, base_datetime
     """
     with get_engine().connect() as conn:
-        df = pd.read_sql_query(text(sql), conn, params={"m1": int(mmsi_1), "m2": int(mmsi_2)})
+        df = pd.read_sql_query(text(sql), conn, params=params)
     if not df.empty:
         df["base_datetime"] = pd.to_datetime(df["base_datetime"], utc=True)
     return df

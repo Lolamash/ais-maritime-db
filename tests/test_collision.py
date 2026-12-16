@@ -323,3 +323,49 @@ def test_cli_fingerprint_and_plan_tree():
     assert "Hash Join" in ops
 
 
+def test_time_window_filtering_for_collision_and_loitering():
+    t0 = datetime(2023, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+
+    # 碰撞检测：仅保留前 2 分钟（两船尚未接近）应无预警；放宽到全程则检出 1 对
+    df_col = _make_crossing_vessels()
+    early = detect_collisions_local(
+        df_col,
+        CollisionConfig(
+            distance_m=500.0,
+            time_window_sec=60,
+            min_sog=0.5,
+            start_time=t0,
+            end_time=t0 + timedelta(seconds=60),
+        ),
+    )
+    assert early.pairs.empty
+
+    full = detect_collisions_local(
+        df_col,
+        CollisionConfig(
+            distance_m=500.0,
+            time_window_sec=60,
+            min_sog=0.5,
+            start_time=t0,
+            end_time=t0 + timedelta(minutes=10),
+        ),
+    )
+    assert len(full.pairs) == 1
+
+    # 异常徘徊：截断到仅 3 分钟（不足最小点数/时长）应过滤，完整窗口则检出绕圈船
+    df_anom = _make_circling_and_straight_vessels()
+    short_anom = detect_loitering_local(
+        df_anom,
+        LoiteringConfig(start_time=t0, end_time=t0 + timedelta(minutes=3)),
+    )
+    assert short_anom.empty
+
+    full_anom = detect_loitering_local(
+        df_anom,
+        LoiteringConfig(start_time=t0, end_time=t0 + timedelta(minutes=30)),
+    )
+    assert len(full_anom) == 1
+    assert int(full_anom.iloc[0]["mmsi"]) == 300000001
+
+
+

@@ -143,9 +143,30 @@ def _filter_and_rank_anomalies(
     return out.head(config.max_vessels)[ANOMALY_COLUMNS].reset_index(drop=True)
 
 
+def _to_utc_timestamp(dt: object) -> pd.Timestamp:
+    ts = pd.Timestamp(dt)
+    return ts.tz_convert("UTC") if ts.tzinfo is not None else ts.tz_localize("UTC")
+
+
 def detect_loitering_postgis(config: LoiteringConfig) -> pd.DataFrame:
     """使用 PostGIS 窗口函数（LAG / ST_Distance / ST_Azimuth）计算单船运动学特征并识别异常徘徊。"""
-    sql = """
+    where_clauses: list[str] = []
+    params: dict[str, object] = {
+        "step_min_m": float(config.step_min_m),
+        "min_sog": float(config.min_sog),
+        "max_sog": float(config.max_sog),
+        "min_points": int(config.min_points),
+        "min_path_m": float(config.min_path_m),
+    }
+    if config.start_time is not None:
+        where_clauses.append("base_datetime >= :start_time")
+        params["start_time"] = config.start_time
+    if config.end_time is not None:
+        where_clauses.append("base_datetime <= :end_time")
+        params["end_time"] = config.end_time
+    where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+    sql = f"""
     WITH ordered AS (
         SELECT
             mmsi,
@@ -159,6 +180,7 @@ def detect_loitering_postgis(config: LoiteringConfig) -> pd.DataFrame:
             FIRST_VALUE(geom) OVER (PARTITION BY mmsi ORDER BY base_datetime) AS first_geom,
             FIRST_VALUE(geom) OVER (PARTITION BY mmsi ORDER BY base_datetime DESC) AS last_geom
         FROM ais_points
+        {where_sql}
     ),
     steps AS (
         SELECT
@@ -243,13 +265,6 @@ def detect_loitering_postgis(config: LoiteringConfig) -> pd.DataFrame:
     FROM vessel_agg v
     LEFT JOIN turn_agg t ON t.mmsi = v.mmsi
     """
-    params = {
-        "step_min_m": float(config.step_min_m),
-        "min_sog": float(config.min_sog),
-        "max_sog": float(config.max_sog),
-        "min_points": int(config.min_points),
-        "min_path_m": float(config.min_path_m),
-    }
     with get_engine().connect() as conn:
         metrics_df = pd.read_sql_query(text(sql), conn, params=params)
     return _filter_and_rank_anomalies(metrics_df, config)
@@ -265,6 +280,12 @@ def detect_loitering_local(
 
     data = frame.copy()
     data["base_datetime"] = pd.to_datetime(data["base_datetime"], utc=True)
+    if config.start_time is not None:
+        data = data[data["base_datetime"] >= _to_utc_timestamp(config.start_time)]
+    if config.end_time is not None:
+        data = data[data["base_datetime"] <= _to_utc_timestamp(config.end_time)]
+    if data.empty:
+        return pd.DataFrame(columns=ANOMALY_COLUMNS)
     records: list[dict[str, object]] = []
 
     for mmsi, group in data.sort_values("base_datetime").groupby("mmsi", sort=False):
@@ -342,9 +363,22 @@ def detect_loitering_local(
     return _filter_and_rank_anomalies(pd.DataFrame(records), config)
 
 
-def load_vessel_track_postgis(mmsi: int) -> pd.DataFrame:
-    """从 PostGIS 读取单艘异常船舶的完整轨迹（用于地图定位与航速/航向曲线）。"""
-    sql = """
+def load_vessel_track_postgis(
+    mmsi: int,
+    *,
+    start_time: object | None = None,
+    end_time: object | None = None,
+) -> pd.DataFrame:
+    """从 PostGIS 读取单艘异常船舶的轨迹（用于地图定位与航速/航向曲线）。"""
+    clauses = ["mmsi = :mmsi"]
+    params: dict[str, object] = {"mmsi": int(mmsi)}
+    if start_time is not None:
+        clauses.append("base_datetime >= :start_time")
+        params["start_time"] = start_time
+    if end_time is not None:
+        clauses.append("base_datetime <= :end_time")
+        params["end_time"] = end_time
+    sql = f"""
     SELECT
         mmsi,
         COALESCE(vessel_name, mmsi::text) AS vessel_name,
@@ -354,11 +388,11 @@ def load_vessel_track_postgis(mmsi: int) -> pd.DataFrame:
         sog,
         cog
     FROM ais_points
-    WHERE mmsi = :mmsi
+    WHERE {' AND '.join(clauses)}
     ORDER BY base_datetime
     """
     with get_engine().connect() as conn:
-        df = pd.read_sql_query(text(sql), conn, params={"mmsi": int(mmsi)})
+        df = pd.read_sql_query(text(sql), conn, params=params)
     if not df.empty:
         df["base_datetime"] = pd.to_datetime(df["base_datetime"], utc=True)
     return df

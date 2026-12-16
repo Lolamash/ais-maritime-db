@@ -74,3 +74,5 @@ class LoiteringConfig:
     min_duration_min: float = 5.0
     step_min_m: float = 20.0
     max_vessels: int = 100
+    start_time: datetime | None = None
+    end_time: datetime | None = None

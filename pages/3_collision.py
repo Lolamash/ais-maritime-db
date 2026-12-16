@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -78,18 +79,58 @@ def check_db_status() -> tuple[bool, str, int]:
 
 
 @st.cache_data(ttl=30, show_spinner=False)
+def get_time_bounds(db_ready: bool) -> tuple[datetime | None, datetime | None, datetime | None]:
+    """返回数据集 (最小时间, 最大时间, 最活跃高峰小时起点)，均为 UTC。"""
+    try:
+        if db_ready:
+            row = query_df(
+                "SELECT min(base_datetime) AS t_min, max(base_datetime) AS t_max FROM ais_points"
+            ).iloc[0]
+            t_min, t_max = row["t_min"], row["t_max"]
+            peak_df = query_df(
+                """
+                SELECT date_trunc('hour', base_datetime AT TIME ZONE 'UTC') AS peak_hr
+                FROM ais_points
+                GROUP BY 1
+                ORDER BY count(*) DESC, 1 ASC
+                LIMIT 1
+                """
+            )
+            t_peak = peak_df.iloc[0]["peak_hr"] if not peak_df.empty else t_min
+        else:
+            df = load_sample_df()
+            t_min, t_max = df["base_datetime"].min(), df["base_datetime"].max()
+            t_peak = t_min
+        if pd.isna(t_min) or pd.isna(t_max):
+            return None, None, None
+        dt_min = pd.Timestamp(t_min).tz_convert("UTC").to_pydatetime()
+        dt_max = pd.Timestamp(t_max).tz_convert("UTC").to_pydatetime()
+        ts_peak = pd.Timestamp(t_peak)
+        dt_peak = (
+            ts_peak.tz_convert("UTC") if ts_peak.tzinfo is not None else ts_peak.tz_localize("UTC")
+        ).to_pydatetime()
+        return dt_min, dt_max, dt_peak
+    except Exception:
+        return None, None, None
+
+
+@st.cache_data(ttl=30, show_spinner=False)
 def cached_collision_query(
     db_ready: bool,
     distance_m: float,
     time_window_sec: int,
     min_sog: float,
     strategy: CollisionStrategy,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
 ):
     cfg = CollisionConfig(
         distance_m=distance_m,
         time_window_sec=time_window_sec,
         min_sog=min_sog,
         strategy=strategy,
+        start_time=start_time,
+        end_time=end_time,
     )
     if db_ready:
         return detect_collisions_postgis(cfg, with_explain=True)
@@ -104,6 +145,8 @@ def cached_loitering_query(
     min_path_m: float,
     min_tortuosity: float,
     min_turn_deg: float,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
 ) -> pd.DataFrame:
     cfg = LoiteringConfig(
         min_sog=min_sog,
@@ -111,6 +154,8 @@ def cached_loitering_query(
         min_path_m=min_path_m,
         min_tortuosity=min_tortuosity,
         min_cumulative_turn_deg=min_turn_deg,
+        start_time=start_time,
+        end_time=end_time,
     )
     if db_ready:
         return detect_loitering_postgis(cfg)
@@ -449,6 +494,45 @@ else:
 
 with st.sidebar:
     st.header("预警规则配置")
+    t_min_utc, t_max_utc, t_peak_utc = get_time_bounds(db_ready)
+    query_start_time: datetime | None = None
+    query_end_time: datetime | None = None
+    if t_min_utc is not None and t_max_utc is not None and t_max_utc > t_min_utc:
+        slider_min = t_min_utc.replace(tzinfo=None, second=0, microsecond=0)
+        slider_max = (t_max_utc.replace(tzinfo=None) + timedelta(seconds=59)).replace(
+            second=0, microsecond=0
+        )
+        span = slider_max - slider_min
+        if span > timedelta(hours=1):
+            peak_naive = (
+                t_peak_utc.replace(tzinfo=None, minute=0, second=0, microsecond=0)
+                if t_peak_utc is not None
+                else slider_min
+            )
+            default_start = min(max(peak_naive, slider_min), slider_max)
+            default_end = min(default_start + timedelta(minutes=30), slider_max)
+            if default_end <= default_start:
+                default_start = max(slider_min, slider_max - timedelta(minutes=30))
+                default_end = slider_max
+            step_delta = timedelta(minutes=15)
+        else:
+            default_start = slider_min
+            default_end = slider_max
+            step_delta = timedelta(minutes=1)
+        if slider_max > slider_min:
+            sel_start, sel_end = st.slider(
+                "监测时间段 (UTC)",
+                min_value=slider_min,
+                max_value=slider_max,
+                value=(default_start, default_end),
+                step=step_delta,
+                format="MM-DD HH:mm",
+                help="筛选指定时间窗口内的在航船舶会遇与异常徘徊目标；百万级大跨度数据默认自动聚焦最活跃 30 分钟窗口以保持实时响应。",
+            )
+            if sel_start > slider_min or sel_end < slider_max:
+                query_start_time = sel_start.replace(tzinfo=timezone.utc)
+                query_end_time = sel_end.replace(tzinfo=timezone.utc)
+
     distance_m = st.slider(
         "安全警戒距离（米）",
         min_value=100,
@@ -500,6 +584,8 @@ collision_result = cached_collision_query(
     time_window_sec=int(time_window_sec),
     min_sog=float(min_sog),
     strategy=strategy,
+    start_time=query_start_time,
+    end_time=query_end_time,
 )
 pairs_df = collision_result.pairs
 if hide_escort and not pairs_df.empty:
@@ -512,6 +598,8 @@ anomalies_df = cached_loitering_query(
     min_path_m=300.0,
     min_tortuosity=float(loiter_min_tort),
     min_turn_deg=float(loiter_min_turn),
+    start_time=query_start_time,
+    end_time=query_end_time,
 )
 
 k1, k2, k3, k4 = st.columns(4)
@@ -577,10 +665,16 @@ with tab_warn:
         st.subheader(f"2. 智能避碰研判与动态会遇推演：{sel['vessel_name_1']} ↔ {sel['vessel_name_2']}")
 
         if db_ready:
-            tracks = load_pair_tracks_postgis(m1, m2)
+            tracks = load_pair_tracks_postgis(
+                m1, m2, start_time=query_start_time, end_time=query_end_time
+            )
         else:
             sample_df = load_sample_df()
             tracks = sample_df[sample_df["mmsi"].isin([m1, m2])].copy()
+            if query_start_time is not None:
+                tracks = tracks[tracks["base_datetime"] >= pd.Timestamp(query_start_time)]
+            if query_end_time is not None:
+                tracks = tracks[tracks["base_datetime"] <= pd.Timestamp(query_end_time)]
 
         dist_series = compute_pair_distance_series(
             tracks, m1, m2, bucket_sec=int(time_window_sec), min_sog=float(min_sog)
@@ -694,10 +788,16 @@ with tab_anomaly:
         )
 
         if db_ready:
-            v_track = load_vessel_track_postgis(sel_mmsi)
+            v_track = load_vessel_track_postgis(
+                sel_mmsi, start_time=query_start_time, end_time=query_end_time
+            )
         else:
             sample_df = load_sample_df()
             v_track = sample_df[sample_df["mmsi"] == sel_mmsi].copy()
+            if query_start_time is not None:
+                v_track = v_track[v_track["base_datetime"] >= pd.Timestamp(query_start_time)]
+            if query_end_time is not None:
+                v_track = v_track[v_track["base_datetime"] <= pd.Timestamp(query_end_time)]
 
         left_a, right_a = st.columns([1.4, 1.0])
         with left_a:
@@ -763,6 +863,8 @@ with tab_diag:
                 distance_m=float(distance_m),
                 time_window_sec=int(time_window_sec),
                 min_sog=float(min_sog),
+                start_time=query_start_time,
+                end_time=query_end_time,
             )
             with st.spinner("正在采集各检索引擎模式的实时执行延迟与 I/O 统计..."):
                 summary_df, bench_results = benchmark_collision_strategies(bench_cfg)
