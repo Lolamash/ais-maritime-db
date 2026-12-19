@@ -24,6 +24,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.benchmark.geohash_cover import polygon_wkt_to_geohash_ranges
+from src.benchmark.hot_cold import (
+    HotColdBenchConfig,
+    hot_cold_rows_to_df,
+    run_hot_cold_benchmark,
+)
 from src.benchmark.index_bench import (
     discover_query_scenarios,
     index_rows_to_df,
@@ -1127,6 +1132,104 @@ with tab_summary:
     )
 
     st.divider()
+    st.subheader("🚀 冷热分离架构端到端原型实测（传统单表 vs 时间分区 BRIN + 自适应冷表）")
+    st.caption(
+        "使用完全隔离的 `bench_hc_*` 临时表（测完自动清理，零改动 A/B/C 业务表），以真实时间轴切分历史 85% 冷数据与最新 15% 实时热写入，"
+        "同场对比并发写入吞吐、写入 WAL、总存储占用、透明联合查询 8KB 页数，以及过期 15% 数据清理（DELETE vs DETACH+DROP PARTITION）。"
+    )
+    if st.button(
+        "运行冷热分离架构端到端对比实测",
+        type="primary",
+        disabled=not db_ready,
+    ):
+        hc_prog = st.progress(0.0, text="准备冷热分离端到端对照实验...")
+        try:
+            hc_res = run_hot_cold_benchmark(
+                active_wkt,
+                config=HotColdBenchConfig(
+                    brin_pages_per_range=int(brin_ppr),
+                    query_repeats=int(repeats),
+                    query_warmup=int(warmup),
+                ),
+                progress_cb=lambda r, m: hc_prog.progress(r, text=m),
+            )
+            st.session_state["d_hot_cold_res"] = hc_res
+        except Exception as exc:
+            st.error(f"冷热分离端到端实测失败：{exc}")
+
+    hc_res_state = st.session_state.get("d_hot_cold_res")
+    if isinstance(hc_res_state, dict) and hc_res_state.get("rows"):
+        hc_df = hot_cold_rows_to_df(hc_res_state)
+        mono_r = hc_df[hc_df["arch_key"] == "monolithic"].iloc[0]
+        hc_r = hc_df[hc_df["arch_key"] == "hot_cold"].iloc[0]
+
+        if hc_res_state.get("vessels_match"):
+            st.success(
+                f"✅ 冷热透明联合查询一致性校验通过：两套架构全时间段均精准命中 `{int(hc_r['query_distinct_vessels']):,}` 艘违规船。"
+            )
+        else:
+            st.warning(
+                f"⚠️ 命中船数存在边界差异：单表 `{int(mono_r['query_distinct_vessels']):,}` vs 冷热 `{int(hc_r['query_distinct_vessels']):,}`。"
+            )
+
+        hm1, hm2, hm3, hm4 = st.columns(4)
+        w_gain = (float(hc_r["write_throughput_rps"]) / max(float(mono_r["write_throughput_rps"]), 1.0) - 1.0) * 100.0
+        wal_drop = (1.0 - float(hc_r["write_wal_bytes"]) / max(float(mono_r["write_wal_bytes"]), 1.0)) * 100.0
+        sz_drop = (1.0 - float(hc_r["total_storage_bytes"]) / max(float(mono_r["total_storage_bytes"]), 1.0)) * 100.0
+        io_drop = (1.0 - float(hc_r["query_buffer_blocks"]) / max(float(mono_r["query_buffer_blocks"]), 1.0)) * 100.0
+        ret_speedup = float(mono_r["retire_elapsed_ms"]) / max(float(hc_r["retire_elapsed_ms"]), 0.01)
+
+        hm1.metric(
+            "热写入吞吐提升",
+            f"{float(hc_r['write_throughput_rps']):,.0f} rps",
+            delta=f"{w_gain:+.1f}% · WAL 降 {wal_drop:.1f}%",
+        )
+        hm2.metric(
+            "总有效存储体积",
+            format_bytes(hc_r["total_storage_bytes"]),
+            delta=f"降幅 {sz_drop:.1f}%",
+        )
+        hm3.metric(
+            "联合查询访问页数",
+            f"{int(hc_r['query_buffer_blocks']):,} 页",
+            delta=f"降幅 {io_drop:.1f}%",
+        )
+        hm4.metric(
+            "过期分区清理提速",
+            f"{float(hc_r['retire_elapsed_ms']):.1f} ms",
+            delta=f"快 {ret_speedup:.1f}× · WAL {format_bytes(hc_r['retire_wal_bytes'])}",
+        )
+
+        hc_disp = hc_df[
+            [
+                "label",
+                "write_throughput_rps",
+                "write_wal_bytes",
+                "total_storage_bytes",
+                "query_buffer_blocks",
+                "query_median_ms",
+                "query_distinct_vessels",
+                "retire_elapsed_ms",
+                "retire_wal_bytes",
+            ]
+        ].copy()
+        hc_disp["write_wal_bytes"] = hc_disp["write_wal_bytes"].map(format_bytes)
+        hc_disp["total_storage_bytes"] = hc_disp["total_storage_bytes"].map(format_bytes)
+        hc_disp["retire_wal_bytes"] = hc_disp["retire_wal_bytes"].map(format_bytes)
+        hc_disp.columns = [
+            "架构方案",
+            "实时写吞吐(rps)",
+            "写 WAL 总量",
+            "有效总存储",
+            "查询访问页(8KB)",
+            "查询耗时(ms)",
+            "命中船数",
+            "过期清理耗时(ms)",
+            "过期清理 WAL",
+        ]
+        st.dataframe(hc_disp, use_container_width=True, hide_index=True)
+
+    st.divider()
     st.subheader("实验报告数据导出")
 
     cur_dataset_rows = int(bench_status.bench_points_rows) if bench_status else 0
@@ -1158,9 +1261,11 @@ with tab_summary:
         ),
         "wide_region_rows": cur_wide_df.to_dict(orient="records") if not cur_wide_df.empty else [],
         "write_rows": cur_write_df.to_dict(orient="records") if not cur_write_df.empty else [],
+        "hot_cold_result": hc_res_state if isinstance(hc_res_state, dict) else None,
     }
     has_any_result = any(
-        bool(export_payload[k]) for k in ("storage_rows", "index_rows", "write_rows")
+        bool(export_payload[k])
+        for k in ("storage_rows", "index_rows", "write_rows", "hot_cold_result")
     )
 
     st.download_button(

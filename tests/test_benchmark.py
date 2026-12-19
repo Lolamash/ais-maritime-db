@@ -23,6 +23,13 @@ from src.benchmark.geohash_cover import (
     merge_prefixes_to_ranges,
     polygon_wkt_to_geohash_ranges,
 )
+from src.benchmark.hot_cold import (
+    _prepare_hot_copy_payloads,
+    build_hot_partition_ddls,
+    build_monolithic_query_sql,
+    build_unified_hot_cold_query_params,
+    build_unified_hot_cold_query_sql,
+)
 from src.benchmark.index_bench import build_index_query_sql, normalize_polygon_wkt
 from src.benchmark.models import INDEX_PROFILES, WRITE_PROFILE_BY_KEY, WriteBenchConfig
 from src.benchmark.run_report import (
@@ -508,3 +515,48 @@ def test_render_and_sync_taskd_markdown(tmp_path: Path):
     assert "Header" in updated and "Footer" in updated
     assert "300,000.0" in updated
     assert "\nold\n" not in updated
+
+
+def test_hot_cold_partition_ddls_and_unified_query_sql():
+    t_min = datetime(2023, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    retire_ts = datetime(2023, 1, 1, 3, 0, 0, tzinfo=timezone.utc)
+    cutoff_ts = datetime(2023, 1, 1, 17, 0, 0, tzinfo=timezone.utc)
+
+    ddls = build_hot_partition_ddls(
+        t_min=t_min, retire_ts=retire_ts, cutoff_ts=cutoff_ts, brin_pages_per_range=64
+    )
+    assert len(ddls) == 4
+    assert "PARTITION BY RANGE (base_datetime)" in ddls[0]
+    assert "PARTITION OF bench_hc_hot" in ddls[1]
+    assert "TO (MAXVALUE)" in ddls[2]
+    assert "USING BRIN (base_datetime)" in ddls[3]
+    assert "pages_per_range = 64" in ddls[3]
+
+    uni_sql = build_unified_hot_cold_query_sql()
+    assert "bench_hc_cold" in uni_sql
+    assert "bench_hc_hot" in uni_sql
+    assert "base_datetime >= :cutoff_ts" in uni_sql
+    assert "lon BETWEEN :xmin AND :xmax" in uni_sql
+    assert "lat BETWEEN :ymin AND :ymax" in uni_sql
+    assert "UNION ALL" in uni_sql
+
+    uni_params = build_unified_hot_cold_query_params(
+        "POLYGON((-122.5 47.5, -122.2 47.5, -122.2 47.8, -122.5 47.8, -122.5 47.5))",
+        cutoff_ts,
+    )
+    assert uni_params["xmin"] < -122.5 and uni_params["xmax"] > -122.2
+    assert uni_params["ymin"] < 47.5 and uni_params["ymax"] > 47.8
+
+    mono_sql = build_monolithic_query_sql()
+    assert "bench_hc_mono" in mono_sql
+
+    sample_rows = [
+        (300000001 + i, cutoff_ts, -122.37, 47.64, 5.0, 90.0, "c23nb62w")
+        for i in range(25)
+    ]
+    payloads = _prepare_hot_copy_payloads(sample_rows, concurrency=4, batch_size=3)
+    total_lines = sum(
+        len(chunk.decode("utf-8").splitlines()) for worker in payloads for chunk in worker
+    )
+    assert len(payloads) == 4
+    assert total_lines == 25
